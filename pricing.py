@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """
 Script diário de precificação (one-shot, pronto para Docker + cron):
+- Consulta instâncias/taxas no BD preferencialmente via HTTP (GET {API_BASE_URL}/agente/instancias),
+  com fallback opcional para conexão direta ao MySQL quando configurada.
 - Em nuvem (AWS_BUCKET_GOLD configurado): lista e lê diretamente do Bucket Gold em RAM
-  (sem baixar arquivos para o disco), calcula custos de infraestrutura e impacto de
-  downtime apenas para servidores de empresas válidas e ativas, e grava no próprio
+  (sem baixar arquivos para o disco), lê <empresa>/alertas.json para apurar downtime
+  (Tipo_alerta == POSSIVEL_DOWNTIME, sem fallback pelo Gold quando alertas.json não existe),
+  calcula Valor_Por_Instancia (janela 24h descontando downtime) e Prejuizo_downtime
+  (usando média das últimas 10 ou menos capturas de rede_established), e grava no próprio
   Bucket Gold o arquivo diário de precificação por empresa e o histórico consolidado.
 - Em execução local (--local ou sem AWS_BUCKET_GOLD): lê de DIR_GOLD (com fallback para
-  DIR_SILVER) e grava em DIR_GOLD_COSTS (igual a DIR_GOLD).
+  DIR_SILVER apenas para métricas/hardware) e grava em DIR_GOLD_COSTS (igual a DIR_GOLD).
 """
 from __future__ import annotations
 
@@ -16,9 +20,10 @@ import json
 import os
 import sys
 import traceback
-from datetime import date, datetime, timedelta, timezone
+import urllib.error
+import urllib.request
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from statistics import median
 
 try:
     from dotenv import load_dotenv
@@ -38,19 +43,29 @@ RATES_FILE = SCRIPT_DIR / "instance_rates.json"  # compatibilidade local
 
 # Config / constantes
 HOURS_PER_MONTH = 730.0
+JANELA_DIARIA_HORAS = 24.0
+JANELA_DIARIA_MINUTOS = JANELA_DIARIA_HORAS * 60.0
+QTD_CAPTURAS_MEDIA_ESTABLISHED = 10
 DEFAULT_VALUE_PER_ESTABLISHED = float(os.getenv("DEFAULT_VALUE_PER_ESTABLISHED", "0.001"))  # USD por connection-minute
 DEFAULT_CRITICAL_FACTOR = float(os.getenv("DEFAULT_CRITICAL_FACTOR", "1.0"))
 FALLBACK_PER_VCPU_HOUR = float(os.getenv("FALLBACK_PER_VCPU_HOUR", "0.02"))
 FALLBACK_PER_GB_RAM_HOUR = float(os.getenv("FALLBACK_PER_GB_RAM_HOUR", "0.005"))
 FALLBACK_PER_GB_DISK_MONTH = float(os.getenv("FALLBACK_PER_GB_DISK_MONTH", "0.01"))
 
+# Integração HTTP com API Express (MySQL em instância separada)
+API_BASE_URL = os.getenv("API_BASE_URL", "").strip().rstrip("/")
+API_INTERNAL_KEY = os.getenv("API_INTERNAL_KEY", "").strip()
+API_TIMEOUT_S = float(os.getenv("API_TIMEOUT_S", "8"))
+
 AWS_BUCKET_GOLD = os.getenv("AWS_BUCKET_GOLD", "").strip()
+GOLD_PREFIX = os.getenv("GOLD_PREFIX", "").strip().strip("/")
 AWS_REGION = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1"
 AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID", "").strip()
 AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY", "").strip()
 AWS_SESSION_TOKEN = os.getenv("AWS_SESSION_TOKEN", "").strip()
 
 PREFIXOS_SEM_EMPRESA = {"", "sem_empresa", "none", "null", "nan", "undefined"}
+FORMATO_TS = "%Y-%m-%d %H:%M:%S"
 
 # Mapeamento region_code -> location name usado pela AWS Pricing API
 REGION_TO_LOCATION = {
@@ -247,12 +262,83 @@ def _normalizar_identificador(valor: str | None) -> str:
 
 
 def _empresa_valida(empresa_id: str | None) -> bool:
-    texto = (str(empresa_id).strip() if empresa_id is not None else "")
+    texto = str(empresa_id).strip() if empresa_id is not None else ""
     return texto.lower() not in PREFIXOS_SEM_EMPRESA
 
 
+def _para_bool(valor) -> bool:
+    if isinstance(valor, bool):
+        return valor
+    if valor is None:
+        return False
+    if isinstance(valor, (int, float)):
+        return valor != 0
+    return str(valor).strip().lower() in ("1", "true", "sim", "yes", "t")
+
+
+def _indexar_instancias(registros: list[dict]) -> dict:
+    mapa = {"por_exato": {}, "por_normalizado": {}}
+    for reg in registros:
+        ident = reg.get("identificador")
+        if not ident:
+            continue
+        mapa["por_exato"][ident] = reg
+        norm = _normalizar_identificador(ident)
+        if norm:
+            mapa["por_normalizado"][norm] = reg
+    return mapa
+
+
+def carregar_instancias_http() -> dict | None:
+    """Consulta instâncias e taxas do MySQL via HTTP (GET {API_BASE_URL}/agente/instancias)."""
+    base_url = os.getenv("API_BASE_URL", API_BASE_URL).strip().rstrip("/")
+    if not base_url:
+        return None
+
+    api_key = os.getenv("API_INTERNAL_KEY", API_INTERNAL_KEY).strip()
+    timeout_s = float(os.getenv("API_TIMEOUT_S", str(API_TIMEOUT_S)))
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["X-API-KEY"] = api_key
+
+    url = f"{base_url}/agente/instancias"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        lista = payload.get("instancias") if isinstance(payload, dict) else payload
+        if not isinstance(lista, list):
+            return None
+        registros = []
+        for row in lista:
+            if not isinstance(row, dict):
+                continue
+            ident = row.get("identificador")
+            if not ident:
+                continue
+            rate = _para_float(row.get("valor_por_established"))
+            emp_id = row.get("id_empresa") if row.get("id_empresa") is not None else row.get("fk_empresa")
+            registros.append(
+                {
+                    "id_instancia": row.get("id_instancia"),
+                    "identificador": ident,
+                    "valor_por_established": rate,
+                    "ativo": _para_bool(row.get("ativo")),
+                    "empresa_id": str(emp_id) if emp_id is not None else None,
+                    "empresa_nome": row.get("empresa") or row.get("razao_social"),
+                    "nome": row.get("nome"),
+                }
+            )
+        return _indexar_instancias(registros)
+    except urllib.error.HTTPError as erro:
+        print(f"[AVISO HTTP BD] Falha ao consultar {url} (HTTP {erro.code}).")
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as erro:
+        print(f"[AVISO HTTP BD] API indisponível em {url}: {erro}")
+    return None
+
+
 def _conectar_bd():
-    """Abre conexão com o MySQL quando configurado e disponível; caso contrário retorna None."""
+    """Abre conexão direta com o MySQL apenas como fallback quando HTTP não estiver configurado."""
     db_host = os.getenv("DB_HOST")
     db_user = os.getenv("DB_USER")
     db_pass = os.getenv("DB_PASS") or os.getenv("DB_PASSWORD")
@@ -276,7 +362,15 @@ def _conectar_bd():
 
 
 def carregar_instancias_bd() -> dict | None:
-    """Carrega do BD status (ativo), empresa e valor_por_established de todas as instâncias cadastradas."""
+    """
+    Carrega status (ativo), empresa e valor_por_established de todas as instâncias:
+    1) Via HTTP ({API_BASE_URL}/agente/instancias) — padrão para BD em instância separada;
+    2) Fallback direto via MySQL quando API_BASE_URL não estiver disponível.
+    """
+    via_http = carregar_instancias_http()
+    if via_http is not None:
+        return via_http
+
     conn = _conectar_bd()
     if conn is None:
         return None
@@ -288,33 +382,26 @@ def carregar_instancias_bd() -> dict | None:
                    i.fk_empresa, e.razao_social, i.nome
             FROM instancia i
             INNER JOIN empresa e ON e.id_empresa = i.fk_empresa
+            WHERE i.ativo = 1
             """
         )
-        mapa = {"por_exato": {}, "por_normalizado": {}}
+        registros = []
         for row in cursor.fetchall():
             inst_id, ident, valor_est, ativo, fk_empresa, razao_social, nome_inst = row
             if not ident:
                 continue
-            rate = None
-            if valor_est is not None:
-                try:
-                    rate = float(valor_est)
-                except Exception:
-                    rate = None
-            registro = {
-                "id_instancia": inst_id,
-                "identificador": ident,
-                "valor_por_established": rate,
-                "ativo": bool(ativo),
-                "empresa_id": str(fk_empresa) if fk_empresa is not None else None,
-                "empresa_nome": razao_social,
-                "nome": nome_inst,
-            }
-            mapa["por_exato"][ident] = registro
-            norm = _normalizar_identificador(ident)
-            if norm:
-                mapa["por_normalizado"][norm] = registro
-        return mapa
+            registros.append(
+                {
+                    "id_instancia": inst_id,
+                    "identificador": ident,
+                    "valor_por_established": _para_float(valor_est),
+                    "ativo": _para_bool(ativo),
+                    "empresa_id": str(fk_empresa) if fk_empresa is not None else None,
+                    "empresa_nome": razao_social,
+                    "nome": nome_inst,
+                }
+            )
+        return _indexar_instancias(registros)
     finally:
         try:
             conn.close()
@@ -328,54 +415,38 @@ def _buscar_instancia_no_mapa(mapa: dict, identifier: str) -> dict | None:
     return mapa["por_normalizado"].get(_normalizar_identificador(identifier))
 
 
+def _instancia_ativa_no_bd(instancias_bd: dict | None, identifier: str) -> bool:
+    if instancias_bd is None:
+        return True
+    inst_bd = _buscar_instancia_no_mapa(instancias_bd, identifier)
+    return bool(inst_bd and inst_bd.get("ativo"))
+
+
 def get_rate_from_db(identifier: str, target_date: date):
-    """Consulta o banco para obter o valor vigente por 'Established' de instância ativa."""
-    conn = _conectar_bd()
-    if conn is None:
-        return None
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT valor_por_established FROM instancia WHERE identificador = %s AND ativo = 1 LIMIT 1",
-            (identifier,),
-        )
-        row = cursor.fetchone()
-        if not row:
-            norm = _normalizar_identificador(identifier)
-            cursor.execute("SELECT identificador, valor_por_established FROM instancia WHERE ativo = 1")
-            for ident, valor_est in cursor.fetchall():
-                if ident and _normalizar_identificador(ident) == norm:
-                    row = (valor_est,)
-                    break
-        if row and row[0] is not None:
-            try:
-                return float(row[0])
-            except Exception:
-                return None
-        return None
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+    """Consulta HTTP/MySQL para obter o valor vigente por 'Established' de instância ativa."""
+    mapa = carregar_instancias_bd()
+    if mapa is not None:
+        inst = _buscar_instancia_no_mapa(mapa, identifier)
+        if inst and inst["ativo"]:
+            return inst.get("valor_por_established")
+    return None
 
 
-def _calcular_metricas_telemetria(timestamps: list[datetime], established: list[float]):
-    """Calcula intervalo esperado, minutos de downtime e média de conexões ESTABLISHED."""
-    if not timestamps:
+def _calcular_metricas_established(registros: list[tuple[datetime, float]]):
+    """
+    Calcula a média de rede_established considerando as últimas 10 (ou menos) capturas
+    em ordem cronológica do dia.
+    """
+    if not registros:
         return None
-    timestamps.sort()
-    deltas = [(timestamps[i + 1] - timestamps[i]).total_seconds() for i in range(len(timestamps) - 1)]
-    small = [d for d in deltas if 0 < d < 3600]
-    expected = median(small) if small else 300.0
-    downtime_seconds = sum(max(0.0, d - expected) for d in deltas if d > expected)
-    downtime_minutes = round(downtime_seconds / 60.0, 2)
-    avg_established = round(sum(established) / len(established), 3) if established else 0.0
+    registros.sort(key=lambda item: item[0])
+    ultimos = [val for _, val in registros[-QTD_CAPTURAS_MEDIA_ESTABLISHED:] if val is not None]
+    qtd_media = round(sum(ultimos) / len(ultimos), 3) if ultimos else 0.0
     return {
-        "avg_established": avg_established,
-        "downtime_minutes": downtime_minutes,
-        "expected_interval_seconds": expected,
-        "samples": len(timestamps),
+        "avg_established": qtd_media,
+        "qtd_media_established": qtd_media,
+        "established_amostras_usadas": len(ultimos),
+        "samples": len(registros),
     }
 
 
@@ -397,37 +468,136 @@ def _para_float(valor) -> float | None:
         return None
 
 
-def analisar_gold_instancia(historico_json: dict, atual_json: dict | None, report_date: date) -> dict | None:
+def _parse_ts(texto: str | None) -> datetime | None:
+    if not texto:
+        return None
+    try:
+        return datetime.strptime(str(texto).strip()[:19], FORMATO_TS)
+    except Exception:
+        return None
+
+
+def calcular_tempo_downtime_alertas(
+    alertas_json: dict | None,
+    identifier: str,
+    report_date: date,
+    agora: datetime | None = None,
+) -> dict:
     """
-    Extrai métricas diárias de rede/downtime e metadados de hardware/EC2 diretamente
-    dos arquivos Gold já formatados (historico/<YYYY-MM-DD>.json + atual.json em RAM).
+    Lê os alertas POSSIVEL_DOWNTIME de alertas.json para a máquina no report_date.
+    - Se alertas_json for None (empresa sem alertas.json), retorna tempo_downtime_minutos = 0.0
+      (não usa Gold como fallback).
+    - Se DataFimAlerta estiver null/vazio (alerta aberto), considera o instante `agora`.
+    - Recorta e mescla os intervalos dentro da janela diária padrão (00:00 até 24:00 do report_date).
+    """
+    if not isinstance(alertas_json, dict):
+        return {
+            "tempo_downtime_minutos": 0.0,
+            "alertas_downtime_considerados": 0,
+            "possui_alerta_aberto": False,
+            "fonte_downtime": "sem_alertas_json",
+        }
+
+    ref_agora = agora or datetime.now()
+    janela_inicio = datetime.combine(report_date, time.min)
+    janela_fim = datetime.combine(report_date + timedelta(days=1), time.min)
+
+    id_norm = _normalizar_identificador(identifier)
+    maquinas = (alertas_json.get("AlertasDias") or {}).get("maquinas") or []
+
+    intervalos: list[tuple[datetime, datetime]] = []
+    possui_aberto = False
+
+    for maq in maquinas:
+        if not isinstance(maq, dict):
+            continue
+        if _normalizar_identificador(maq.get("uuid")) != id_norm:
+            continue
+        for alerta in maq.get("alertas") or []:
+            if not isinstance(alerta, dict):
+                continue
+            if alerta.get("Tipo_alerta") != "POSSIVEL_DOWNTIME":
+                continue
+            comp = alerta.get("ComponenteEmAlerta")
+            if comp and comp != "Instancia":
+                continue
+
+            dt_ini = _parse_ts(alerta.get("DataInicioAlerta"))
+            if dt_ini is None:
+                continue
+
+            dt_fim_raw = alerta.get("DataFimAlerta")
+            if dt_fim_raw is None or str(dt_fim_raw).strip() == "":
+                dt_fim = ref_agora
+                possui_aberto = True
+            else:
+                dt_fim = _parse_ts(dt_fim_raw)
+                if dt_fim is None:
+                    continue
+
+            if dt_fim <= dt_ini:
+                continue
+
+            ini_recortado = max(dt_ini, janela_inicio)
+            fim_recortado = min(dt_fim, janela_fim)
+            if fim_recortado > ini_recortado:
+                intervalos.append((ini_recortado, fim_recortado))
+
+    if not intervalos:
+        return {
+            "tempo_downtime_minutos": 0.0,
+            "alertas_downtime_considerados": 0,
+            "possui_alerta_aberto": possui_aberto,
+            "fonte_downtime": "alertas_json",
+        }
+
+    intervalos.sort(key=lambda par: par[0])
+    mesclados: list[list[datetime]] = [[intervalos[0][0], intervalos[0][1]]]
+    for ini, fim in intervalos[1:]:
+        if ini <= mesclados[-1][1]:
+            if fim > mesclados[-1][1]:
+                mesclados[-1][1] = fim
+        else:
+            mesclados.append([ini, fim])
+
+    total_segundos = sum((fim - ini).total_seconds() for ini, fim in mesclados)
+    tempo_minutos = round(min(JANELA_DIARIA_MINUTOS, max(0.0, total_segundos / 60.0)), 2)
+
+    return {
+        "tempo_downtime_minutos": tempo_minutos,
+        "alertas_downtime_considerados": len(intervalos),
+        "possui_alerta_aberto": possui_aberto,
+        "fonte_downtime": "alertas_json",
+    }
+
+
+def analisar_gold_instancia(
+    historico_json: dict,
+    atual_json: dict | None,
+    report_date: date,
+    alertas_json: dict | None = None,
+    agora: datetime | None = None,
+) -> dict | None:
+    """
+    Extrai a média das últimas 10 (ou menos) capturas de rede_established e metadados de
+    hardware/EC2 do Gold em RAM, além de apurar o tempo de downtime exclusivamente via alertas.json.
     """
     if not isinstance(historico_json, dict):
         return None
 
     registros_rede = (historico_json.get("rede") or {}).get("historico") or []
-    timestamps: list[datetime] = []
-    established: list[float] = []
+    capturas: list[tuple[datetime, float | None]] = []
 
     for item in registros_rede:
         if not isinstance(item, dict):
             continue
-        ts = item.get("timestamp")
-        if not ts:
+        t = _parse_ts(item.get("timestamp"))
+        if t is None or t.date() != report_date:
             continue
-        try:
-            t = datetime.strptime(str(ts)[:19], "%Y-%m-%d %H:%M:%S")
-        except Exception:
-            continue
-        if t.date() != report_date:
-            continue
-        timestamps.append(t)
-        val_est = _para_float(item.get("rede_established"))
-        if val_est is not None:
-            established.append(val_est)
+        capturas.append((t, _para_float(item.get("rede_established"))))
 
-    metricas = _calcular_metricas_telemetria(timestamps, established)
-    if not metricas:
+    metricas_est = _calcular_metricas_established(capturas)
+    if not metricas_est:
         return None
 
     infra_hist = historico_json.get("infra") or {}
@@ -443,6 +613,9 @@ def analisar_gold_instancia(historico_json: dict, atual_json: dict | None, repor
             v = infra_atual.get(campo)
         return v if v not in (None, "") else fallback
 
+    ident_real = maquina.get("identifier") or maquina.get("identifier_canonico") or ""
+    downtime_info = calcular_tempo_downtime_alertas(alertas_json, ident_real, report_date, agora=agora)
+
     return {
         "vcpus": _para_int(_infra("vcpus", cpu_atual.get("nucleos_logicos"))),
         "ram_gb": _para_float(_infra("ram_gb", ram_atual.get("total_gb"))),
@@ -454,16 +627,21 @@ def analisar_gold_instancia(historico_json: dict, atual_json: dict | None, repor
         "ec2_tenancy": _infra("ec2_tenancy"),
         "ec2_preinstalled_sw": _infra("ec2_preinstalled_sw"),
         "ec2_license_model": _infra("ec2_license_model"),
-        **metricas,
+        **metricas_est,
+        **downtime_info,
     }
 
 
-def analyze_silver_for_instance(silver_path: Path, report_date: date):
-    """Lê CSV Silver local e calcula avg_established, vcpus, ram_gb, disk_gb e downtime_minutes."""
+def analyze_silver_for_instance(
+    silver_path: Path,
+    report_date: date,
+    alertas_json: dict | None = None,
+    agora: datetime | None = None,
+):
+    """Lê CSV Silver local (compatibilidade) e calcula média das últimas 10 capturas e hardware."""
     if not silver_path.exists():
         return None
-    timestamps = []
-    established = []
+    capturas: list[tuple[datetime, float | None]] = []
     vcpus = None
     ram_gb = None
     disk_gb = None
@@ -472,18 +650,11 @@ def analyze_silver_for_instance(silver_path: Path, report_date: date):
         rdr = csv.DictReader(f, delimiter=";")
         last_row = None
         for r in rdr:
-            ts = r.get("timestamp")
-            try:
-                t = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
-            except Exception:
+            t = _parse_ts(r.get("timestamp"))
+            if t is None or t.date() != report_date:
                 continue
-            if t.date() != report_date:
-                continue
-            timestamps.append(t)
             last_row = r
-            val_est = _para_float(r.get("rede_established"))
-            if val_est is not None:
-                established.append(val_est)
+            capturas.append((t, _para_float(r.get("rede_established"))))
             if vcpus is None:
                 vcpus = _para_int(r.get("vcpus") or r.get("cpu_nucleos_logicos") or r.get("cpu_count_logical"))
             if ram_gb is None:
@@ -493,16 +664,20 @@ def analyze_silver_for_instance(silver_path: Path, report_date: date):
             if declared_monthly_cost is None:
                 declared_monthly_cost = _para_float(r.get("declared_monthly_cost"))
 
-    metricas = _calcular_metricas_telemetria(timestamps, established)
-    if not metricas:
+    metricas_est = _calcular_metricas_established(capturas)
+    if not metricas_est:
         return None
+
+    identifier = (last_row or {}).get("identifier") or silver_path.stem.replace("_sistema", "")
+    downtime_info = calcular_tempo_downtime_alertas(alertas_json, identifier, report_date, agora=agora)
 
     result = {
         "vcpus": vcpus,
         "ram_gb": ram_gb,
         "disk_gb": disk_gb,
         "declared_monthly_cost": declared_monthly_cost,
-        **metricas,
+        **metricas_est,
+        **downtime_info,
     }
     if last_row:
         result["ec2_instance_type"] = last_row.get("ec2_instance_type") or last_row.get("instance_type")
@@ -518,6 +693,11 @@ def analyze_silver_for_instance(silver_path: Path, report_date: date):
 
 
 def compute_costs_for_instance(info: dict, pricing_res: dict, rate_used: float | None, critical_factor: float):
+    """
+    Calcula os custos diários na janela padrão (24h = 1440 min):
+    - Prejuizo_downtime = tempo_downtime * valor_por_established * qtd_media_established (últimas <=10 capturas)
+    - Valor_Por_Instancia = custo diário em tempo de funcionamento (janela 24h - tempo_downtime)
+    """
     hourly = pricing_res.get("hourly")
     basis = pricing_res.get("basis")
     monthly_cost = None
@@ -534,29 +714,40 @@ def compute_costs_for_instance(info: dict, pricing_res: dict, rate_used: float |
     else:
         hourly = parametric_estimate(vcpus=info.get("vcpus"), ram_gb=info.get("ram_gb"), disk_gb=info.get("disk_gb"))
         monthly_cost = round(hourly * HOURS_PER_MONTH, 6)
-    cost_per_min = hourly / 60.0 if hourly else None
 
-    infra_cost_during_downtime = round((cost_per_min or 0.0) * info["downtime_minutes"], 6)
-    revenue_loss = (
-        round(rate_used * info["avg_established"] * info["downtime_minutes"], 6)
-        if rate_used and info["avg_established"]
-        else 0.0
-    )
+    cost_per_min = hourly / 60.0 if hourly else 0.0
+    tempo_downtime = float(info.get("tempo_downtime_minutos") if info.get("tempo_downtime_minutos") is not None else info.get("downtime_minutes") or 0.0)
+    tempo_downtime = round(min(JANELA_DIARIA_MINUTOS, max(0.0, tempo_downtime)), 2)
+    tempo_funcionamento = round(max(0.0, JANELA_DIARIA_MINUTOS - tempo_downtime), 2)
 
-    if rate_used and rate_used > 0:
-        total = round(revenue_loss + infra_cost_during_downtime * 0.1 * critical_factor, 6)
-        calculation_basis = "business_impact_with_infra_fraction"
-    else:
-        total = round(infra_cost_during_downtime * critical_factor, 6)
-        calculation_basis = "infra_cost_proportional"
+    custo_diario_bruto = round(cost_per_min * JANELA_DIARIA_MINUTOS, 6)
+    custo_downtime_descontado = round(cost_per_min * tempo_downtime, 6)
+    valor_por_instancia = round(max(0.0, custo_diario_bruto - custo_downtime_descontado), 6)
+
+    qtd_media_established = float(info.get("qtd_media_established") if info.get("qtd_media_established") is not None else info.get("avg_established") or 0.0)
+    taxa_est = float(rate_used) if rate_used is not None else 0.0
+    prejuizo_downtime = round(tempo_downtime * taxa_est * qtd_media_established * critical_factor, 6)
+    custo_total_dia = round(valor_por_instancia + prejuizo_downtime, 6)
+
+    calculation_basis = "alerts_24h_with_established" if taxa_est > 0 else "alerts_24h_infra_only"
 
     return {
         "monthly_cost": monthly_cost,
         "hourly_cost": hourly,
         "cost_per_minute": round(cost_per_min, 9) if cost_per_min else None,
-        "infra_cost_during_downtime": infra_cost_during_downtime,
-        "estimated_revenue_loss": revenue_loss,
-        "total_estimated_downtime_cost": total,
+        "janela_diaria_minutos": JANELA_DIARIA_MINUTOS,
+        "tempo_downtime_minutos": tempo_downtime,
+        "tempo_funcionamento_minutos": tempo_funcionamento,
+        "custo_diario_bruto": custo_diario_bruto,
+        "custo_downtime_descontado": custo_downtime_descontado,
+        "valor_por_instancia": valor_por_instancia,
+        "qtd_media_established": qtd_media_established,
+        "prejuizo_downtime": prejuizo_downtime,
+        "custo_total_dia": custo_total_dia,
+        # Campos mantidos para retrocompatibilidade
+        "infra_cost_during_downtime": custo_downtime_descontado,
+        "estimated_revenue_loss": prejuizo_downtime,
+        "total_estimated_downtime_cost": prejuizo_downtime,
         "calculation_basis": calculation_basis,
         "pricing_basis": basis,
     }
@@ -593,6 +784,35 @@ def s3_put_json(bucket: str, key: str, obj: dict) -> bool:
         return False
 
 
+def _carregar_alertas_empresa_s3(bucket: str, empresa_id: str, cache_alertas: dict) -> dict | None:
+    if empresa_id in cache_alertas:
+        return cache_alertas[empresa_id]
+    candidatos = [f"{empresa_id}/alertas.json"]
+    if GOLD_PREFIX:
+        candidatos.append(f"{GOLD_PREFIX}/{empresa_id}/alertas.json")
+    doc = None
+    for chave in candidatos:
+        doc = s3_get_json(bucket, chave)
+        if isinstance(doc, dict):
+            break
+    cache_alertas[empresa_id] = doc
+    return doc
+
+
+def _carregar_alertas_empresa_local(empresa_id: str, cache_alertas: dict) -> dict | None:
+    if empresa_id in cache_alertas:
+        return cache_alertas[empresa_id]
+    alertas_path = DIR_GOLD / empresa_id / "alertas.json"
+    doc = None
+    if alertas_path.is_file():
+        try:
+            doc = json.loads(alertas_path.read_text(encoding="utf-8"))
+        except Exception:
+            doc = None
+    cache_alertas[empresa_id] = doc
+    return doc
+
+
 def _listar_entradas_gold_s3(bucket: str, report_date: date) -> list[dict]:
     """
     Lista em RAM os objetos do Bucket Gold no padrão:
@@ -612,7 +832,6 @@ def _listar_entradas_gold_s3(bucket: str, report_date: date) -> list[dict]:
             if not key.endswith(alvo_sufixo):
                 continue
             partes = key.split("/")
-            # Esperado: <empresa>/<identificador>/historico/<YYYY-MM-DD>.json
             if len(partes) != 4 or partes[2] != "historico":
                 continue
             empresa, identifier = partes[0], partes[1]
@@ -630,6 +849,14 @@ def _listar_entradas_gold_s3(bucket: str, report_date: date) -> list[dict]:
     return entradas
 
 
+def _valor_registro_historico(reg: dict, campo_novo: str, campo_legado: str | None = None) -> float:
+    costs = reg.get("costs") or {}
+    val = costs.get(campo_novo)
+    if val is None and campo_legado:
+        val = costs.get(campo_legado)
+    return float(val or 0.0)
+
+
 def _atualizar_historico_empresa(
     hist: dict | None,
     empresa_id: str,
@@ -641,7 +868,11 @@ def _atualizar_historico_empresa(
     costs: dict,
     rate_used: float | None,
 ) -> dict:
-    """Atualiza o histórico consolidado por empresa de forma idempotente por data."""
+    """
+    Atualiza o histórico consolidado por empresa de forma idempotente por data,
+    preservando registros de datas anteriores mesmo quando taxas/valores são ajustados depois,
+    e acumulando os totais históricos gravados por instância.
+    """
     if not isinstance(hist, dict) or not isinstance(hist.get("instancias"), list):
         hist = {"empresa": empresa_id, "empresa_nome": empresa_nome, "instancias": []}
     elif empresa_nome and not hist.get("empresa_nome"):
@@ -671,6 +902,19 @@ def _atualizar_historico_empresa(
     historico_lista.append(hist_record)
     historico_lista.sort(key=lambda r: r.get("date") or "")
     inst_entry["historico_precos"] = historico_lista
+
+    inst_entry["valor_por_instancia_acumulado"] = round(
+        sum(_valor_registro_historico(r, "valor_por_instancia") for r in historico_lista), 6
+    )
+    inst_entry["prejuizo_downtime_acumulado"] = round(
+        sum(_valor_registro_historico(r, "prejuizo_downtime", "estimated_revenue_loss") for r in historico_lista), 6
+    )
+    inst_entry["tempo_downtime_acumulado_minutos"] = round(
+        sum(_valor_registro_historico(r, "tempo_downtime_minutos") for r in historico_lista), 2
+    )
+    inst_entry["tempo_funcionamento_acumulado_minutos"] = round(
+        sum(_valor_registro_historico(r, "tempo_funcionamento_minutos") for r in historico_lista), 2
+    )
     return hist
 
 
@@ -683,14 +927,13 @@ def _montar_arquivo_precificacao_empresa(
     """Consolida o arquivo diário de precificação de uma empresa."""
     custo_mensal_total = round(sum((i["costs"].get("monthly_cost") or 0.0) for i in itens_empresa), 6)
     custo_horario_total = round(sum((i["costs"].get("hourly_cost") or 0.0) for i in itens_empresa), 6)
-    downtime_total = round(sum((i["info"].get("downtime_minutes") or 0.0) for i in itens_empresa), 2)
-    infra_downtime_total = round(
-        sum((i["costs"].get("infra_cost_during_downtime") or 0.0) for i in itens_empresa), 6
-    )
-    perda_receita_total = round(sum((i["costs"].get("estimated_revenue_loss") or 0.0) for i in itens_empresa), 6)
-    prejuizo_total = round(
-        sum((i["costs"].get("total_estimated_downtime_cost") or 0.0) for i in itens_empresa), 6
-    )
+    custo_diario_bruto_total = round(sum((i["costs"].get("custo_diario_bruto") or 0.0) for i in itens_empresa), 6)
+    custo_downtime_desc_total = round(sum((i["costs"].get("custo_downtime_descontado") or 0.0) for i in itens_empresa), 6)
+    valor_por_instancia_total = round(sum((i["costs"].get("valor_por_instancia") or 0.0) for i in itens_empresa), 6)
+    downtime_total = round(sum((i["costs"].get("tempo_downtime_minutos") or 0.0) for i in itens_empresa), 2)
+    funcionamento_total = round(sum((i["costs"].get("tempo_funcionamento_minutos") or 0.0) for i in itens_empresa), 2)
+    prejuizo_downtime_total = round(sum((i["costs"].get("prejuizo_downtime") or 0.0) for i in itens_empresa), 6)
+    custo_total_dia_empresa = round(valor_por_instancia_total + prejuizo_downtime_total, 6)
 
     return {
         "data_referencia": report_date.isoformat(),
@@ -703,10 +946,17 @@ def _montar_arquivo_precificacao_empresa(
             "total_instancias": len(itens_empresa),
             "custo_mensal_infra_total": custo_mensal_total,
             "custo_horario_infra_total": custo_horario_total,
+            "custo_diario_bruto_total": custo_diario_bruto_total,
+            "custo_downtime_descontado_total": custo_downtime_desc_total,
+            "valor_por_instancia_total": valor_por_instancia_total,
             "downtime_total_minutos": downtime_total,
-            "custo_infra_durante_downtime_total": infra_downtime_total,
-            "perda_receita_estimada_total": perda_receita_total,
-            "prejuizo_total_estimado": prejuizo_total,
+            "tempo_funcionamento_total_minutos": funcionamento_total,
+            "prejuizo_downtime_total": prejuizo_downtime_total,
+            "custo_total_dia_empresa": custo_total_dia_empresa,
+            # Retrocompatibilidade
+            "custo_infra_durante_downtime_total": custo_downtime_desc_total,
+            "perda_receita_estimada_total": prejuizo_downtime_total,
+            "prejuizo_total_estimado": prejuizo_downtime_total,
         },
         "instancias": itens_empresa,
     }
@@ -723,7 +973,7 @@ def _processar_instancia(
     report_date: date,
     use_disk_cache: bool,
 ) -> dict | None:
-    """Valida instância no BD (quando disponível), calcula preços e retorna o item da empresa."""
+    """Valida instância no BD (via HTTP/fallback MySQL), calcula preços e retorna o item da empresa."""
     if not _empresa_valida(empresa_id):
         return None
 
@@ -772,8 +1022,13 @@ def _processar_instancia(
     }
 
 
-def _executar_s3_em_memoria(report_date: date, instancias_bd: dict | None, cache: dict) -> list[str]:
-    """Lê Gold diretamente do S3 em RAM (sem baixar arquivos) e grava precificação + histórico por empresa no S3."""
+def _executar_s3_em_memoria(
+    report_date: date,
+    instancias_bd: dict | None,
+    cache: dict,
+    agora: datetime | None = None,
+) -> list[str]:
+    """Lê Gold e alertas.json diretamente do S3 em RAM (sem baixar arquivos) e grava precificação + histórico no S3."""
     if not boto3:
         raise RuntimeError("Biblioteca boto3 indisponível para leitura do Bucket Gold.")
     entradas = _listar_entradas_gold_s3(AWS_BUCKET_GOLD, report_date)
@@ -781,11 +1036,17 @@ def _executar_s3_em_memoria(report_date: date, instancias_bd: dict | None, cache
         print(f"[INFO] Nenhum histórico Gold encontrado em s3://{AWS_BUCKET_GOLD} para {report_date.isoformat()}.")
         return []
 
+    ref_agora = agora or datetime.now()
+    cache_alertas: dict[str, dict | None] = {}
     por_empresa: dict[str, dict] = {}
     processados_norm: set[tuple[str, str]] = set()
+
     for ent in entradas:
         empresa_dir = ent["empresa"]
         identifier = ent["identifier"]
+        if not _instancia_ativa_no_bd(instancias_bd, identifier):
+            print(f"[INFO] Instância '{identifier}' inativa ou não cadastrada no BD; atualização de preço ignorada.")
+            continue
         try:
             hist_json = s3_get_json(AWS_BUCKET_GOLD, ent["key_historico"])
             if not hist_json:
@@ -800,7 +1061,13 @@ def _executar_s3_em_memoria(report_date: date, instancias_bd: dict | None, cache
             if not infra_hist:
                 atual_json = s3_get_json(AWS_BUCKET_GOLD, ent["key_atual"])
 
-            info = analisar_gold_instancia(hist_json, atual_json, report_date)
+            alertas_json = _carregar_alertas_empresa_s3(AWS_BUCKET_GOLD, emp_id_json, cache_alertas)
+            if alertas_json is None and emp_id_json != empresa_dir:
+                alertas_json = _carregar_alertas_empresa_s3(AWS_BUCKET_GOLD, empresa_dir, cache_alertas)
+
+            info = analisar_gold_instancia(
+                hist_json, atual_json, report_date, alertas_json=alertas_json, agora=ref_agora
+            )
             if not info:
                 continue
 
@@ -867,12 +1134,19 @@ def _executar_s3_em_memoria(report_date: date, instancias_bd: dict | None, cache
     return chaves_geradas
 
 
-def _executar_local(report_date: date, instancias_bd: dict | None, cache: dict) -> list[str]:
+def _executar_local(
+    report_date: date,
+    instancias_bd: dict | None,
+    cache: dict,
+    agora: datetime | None = None,
+) -> list[str]:
     """
     Execução local padrão: prioriza DIR_GOLD (<empresa>/<identificador>/historico/<YYYY-MM-DD>.json)
     com fallback para DIR_SILVER (<empresa>/**/<identificador>_sistema.csv) e grava em
     DIR_GOLD_COSTS (igual a DIR_GOLD).
     """
+    ref_agora = agora or datetime.now()
+    cache_alertas: dict[str, dict | None] = {}
     por_empresa: dict[str, dict] = {}
     processados_norm: set[tuple[str, str]] = set()
 
@@ -884,6 +1158,9 @@ def _executar_local(report_date: date, instancias_bd: dict | None, cache: dict) 
             empresa_dir = pasta.name
             for maq_dir in sorted(pasta.iterdir()):
                 if not maq_dir.is_dir():
+                    continue
+                if not _instancia_ativa_no_bd(instancias_bd, maq_dir.name):
+                    print(f"[INFO] Instância '{maq_dir.name}' inativa ou não cadastrada no BD; atualização de preço ignorada.")
                     continue
                 hist_path = maq_dir / "historico" / f"{report_date.isoformat()}.json"
                 if not hist_path.is_file():
@@ -901,7 +1178,13 @@ def _executar_local(report_date: date, instancias_bd: dict | None, cache: dict) 
                         if atual_path.is_file()
                         else None
                     )
-                    info = analisar_gold_instancia(hist_json, atual_json, report_date)
+                    alertas_json = _carregar_alertas_empresa_local(emp_id_json, cache_alertas)
+                    if alertas_json is None and emp_id_json != empresa_dir:
+                        alertas_json = _carregar_alertas_empresa_local(empresa_dir, cache_alertas)
+
+                    info = analisar_gold_instancia(
+                        hist_json, atual_json, report_date, alertas_json=alertas_json, agora=ref_agora
+                    )
                     if not info:
                         continue
 
@@ -940,8 +1223,14 @@ def _executar_local(report_date: date, instancias_bd: dict | None, cache: dict) 
                 identifier = csvfile.stem.replace("_sistema", "")
                 if (empresa_dir, _normalizar_identificador(identifier)) in processados_norm:
                     continue
+                if not _instancia_ativa_no_bd(instancias_bd, identifier):
+                    print(f"[INFO] Instância '{identifier}' inativa ou não cadastrada no BD; atualização de preço ignorada.")
+                    continue
                 try:
-                    info = analyze_silver_for_instance(csvfile, report_date)
+                    alertas_json = _carregar_alertas_empresa_local(empresa_dir, cache_alertas)
+                    info = analyze_silver_for_instance(
+                        csvfile, report_date, alertas_json=alertas_json, agora=ref_agora
+                    )
                     if not info:
                         continue
                     item = _processar_instancia(
