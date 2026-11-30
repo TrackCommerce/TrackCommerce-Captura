@@ -179,9 +179,12 @@ O script `pricing.py` executa em modo **one-shot** (1 ciclo por acionamento): qu
 | Variável | Obrigatória | Descrição / Exemplo |
 | --- | :---: | --- |
 | `AWS_BUCKET_GOLD` | Sim (nuvem) | Nome do Bucket S3 Gold (ex.: `trackcommerce-gold`) |
+| `GOLD_PREFIX` | Não | Prefixo opcional no Gold onde o motor Java publica `<empresa>/alertas.json` |
 | `AWS_REGION` | Recomendada | Região AWS padrão (ex.: `us-east-1`) |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | Opcional | Necessárias apenas fora de EC2/ECS com IAM Role |
-| `DB_HOST`, `DB_USER`, `DB_PASS`, `DB_NAME`, `DB_PORT` | Recomendada | Acesso ao MySQL para filtrar instâncias `ativo = 1` e ler `valor_por_established` |
+| `API_BASE_URL` | Recomendada | URL da API Express (`GET /agente/instancias`) para consultar o MySQL via HTTP |
+| `API_INTERNAL_KEY` | Recomendada | Chave secreta compartilhada com a API Express (`X-API-KEY`) |
+| `DB_HOST`, `DB_USER`, `DB_PASS`, `DB_NAME`, `DB_PORT` | Opcional | Fallback direto ao MySQL caso `API_BASE_URL` não seja informado |
 | `REPORT_DATE` | Não | Data `YYYY-MM-DD` a processar (padrão: dia anterior) |
 | `DEFAULT_VALUE_PER_ESTABLISHED` | Não | Valor padrão por conexão `ESTABLISHED` caso não haja consulta ao BD (padrão: `0.001`) |
 
