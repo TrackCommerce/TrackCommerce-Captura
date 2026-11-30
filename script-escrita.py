@@ -82,6 +82,7 @@ os.makedirs(DIR_BRONZE, exist_ok=True)
 INTERVALO_COLETA = 1       # segundos de espera entre ciclos
 INTERVALO_CPU = 1          # segundos de medição do uso de CPU (bloqueante)
 TOP_PROCESSOS = 50         # quantos processos gravar por ciclo (0 = todos)
+TOP_PROCESSOS_IO = 10      # vagas extras para processos com maior I/O de disco
 
 # Partições ignoradas no monitoramento
 FS_IGNORADOS = {"", "squashfs", "iso9660", "udf", "overlay", "devtmpfs", "tmpfs"}
@@ -521,7 +522,18 @@ def coletar_processos(timestamp):
             continue
 
     linhas.sort(key=lambda l: -((l[7] or 0) + (l[8] or 0)))
-    return linhas[:TOP_PROCESSOS] if TOP_PROCESSOS else linhas
+    if not TOP_PROCESSOS:
+        return linhas
+
+    # Recorte principal por CPU% + RAM%
+    selecionadas = linhas[:TOP_PROCESSOS]
+
+    # Reserva vagas extras para os maiores consumidores de I/O de disco (read_bytes + write_bytes),
+    # evitando perder processos pesados em disco que usam pouca CPU/RAM (ex.: backup, logs)
+    ids_selecionados = {id(l) for l in selecionadas}
+    candidatos_io = [l for l in linhas[TOP_PROCESSOS:] if id(l) not in ids_selecionados]
+    candidatos_io.sort(key=lambda l: -((l[12] or 0) + (l[13] or 0)))
+    return selecionadas + candidatos_io[:TOP_PROCESSOS_IO]
 
 
 def coletar_conexoes_detalhadas(timestamp):
