@@ -80,6 +80,7 @@ BYTES_POR_MB = 1024 ** 2
 
 LIMITE_RAM_ATENCAO = 70.0
 LIMITE_RAM_CRITICO = 85.0
+LIMITE_DISCO_CRITICO = 80.0
 
 COLUNAS_OBRIGATORIAS = ["identifier", "timestamp"]
 
@@ -746,6 +747,37 @@ def contar_alertas_ram_24h(df):
     atencao = int((transicoes == "atencao").sum())
     critico = int((transicoes == "critico").sum())
     return {"total": atencao + critico, "atencao": atencao, "critico": critico}
+
+
+def calcular_previsao_disco(df, janela=60):
+    """Estima crescimento diário (GB/dia) e dias até atingir 80% de uso."""
+    padrao = {"crescimento_gb_dia": 0.0, "dias_ate_critico": None, "status": "estavel"}
+    if not {"disco_usado_gb", "disco_total_gb"}.issubset(df.columns):
+        return padrao
+
+    sub = df[["timestamp", "disco_usado_gb", "disco_total_gb"]].tail(janela).copy()
+    sub["_ts"] = pd.to_datetime(sub["timestamp"], errors="coerce")
+    sub["disco_usado_gb"] = pd.to_numeric(sub["disco_usado_gb"], errors="coerce")
+    sub["disco_total_gb"] = pd.to_numeric(sub["disco_total_gb"], errors="coerce")
+    sub = sub.dropna(subset=["_ts", "disco_usado_gb", "disco_total_gb"])
+    if len(sub) < 2:
+        return padrao
+
+    xs = (sub["_ts"] - sub["_ts"].iloc[0]).dt.total_seconds() / 86400.0
+    ys = sub["disco_usado_gb"]
+    den = ((xs - xs.mean()) ** 2).sum()
+    taxa_dia = float(((xs - xs.mean()) * (ys - ys.mean())).sum() / den) if den > 0 else 0.0
+
+    limite_gb = float(sub["disco_total_gb"].iloc[-1]) * (LIMITE_DISCO_CRITICO / 100.0)
+    usado = float(ys.iloc[-1])
+    if usado >= limite_gb:
+        return {"crescimento_gb_dia": round(taxa_dia, 2), "dias_ate_critico": 0, "status": "critico"}
+    if taxa_dia <= 0.001:
+        return {"crescimento_gb_dia": round(taxa_dia, 2), "dias_ate_critico": None, "status": "estavel"}
+
+    dias = round((limite_gb - usado) / taxa_dia)
+    status = "critico" if dias <= 7 else ("atencao" if dias <= 30 else "seguro")
+    return {"crescimento_gb_dia": round(taxa_dia, 2), "dias_ate_critico": dias, "status": status}
 
 
 def processar_processos(caminhos_csv):
