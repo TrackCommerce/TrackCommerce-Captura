@@ -1321,9 +1321,10 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
       - dashboard.json: atual + janelas 15m (24h) + resumos (~50-150 KB) para os gráficos
       - historico/<YYYY-MM-DD>.json: histórico detalhado limitado apenas ao dia de referência
     """
-    proc_info = processos if isinstance(processos, dict) else {"cpu_top5": [], "ram": {"maior_uso": [], "maior_crescimento": []}}
+    proc_info = processos if isinstance(processos, dict) else {"cpu_top5": [], "ram": {"maior_uso": [], "maior_crescimento": []}, "disco_top5": []}
     proc_cpu = proc_info.get("cpu_top5", [])
     proc_ram = proc_info.get("ram", {"maior_uso": [], "maior_crescimento": []})
+    proc_disco = proc_info.get("disco_top5", [])
     lista_particoes = particoes or []
 
     ult = lambda c: ultimo_valido(df, c)
@@ -1407,6 +1408,9 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
             "p95": est("disco_latencia_ms").get("p95"),
         },
     }
+    iops_tot = disco_atual["iops"]["total"] or 0
+    bytes_tot = (disco_atual["leitura_bytes_s"] or 0) + (disco_atual["escrita_bytes_s"] or 0)
+    disco_atual["kb_por_op"] = round((bytes_tot / 1024) / iops_tot, 1) if iops_tot > 0 else None
     swap_atual = {
         "uso_percent": ult("swap_percent"),
         "total_gb": ult("swap_total_gb"),
@@ -1445,6 +1449,7 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
     }
 
     previsao_ram = calcular_previsao_ram(df)
+    previsao_disco = calcular_previsao_disco(df)
     alertas_ram_24h = contar_alertas_ram_24h(df)
     proximo_pico = calcular_proximo_pico()
 
@@ -1465,6 +1470,9 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
         "disco": {
             "atual": disco_atual,
             "particoes": lista_particoes,
+            "processos_top5": proc_disco,
+            "previsao": previsao_disco,
+            "proximo_pico": proximo_pico,
         },
         "swap": {
             "atual": swap_atual,
@@ -1496,6 +1504,9 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
         "disco": {
             "atual": disco_atual,
             "particoes": lista_particoes,
+            "processos_top5": proc_disco,
+            "previsao": previsao_disco,
+            "proximo_pico": proximo_pico,
             "resumo": {
                 "uso_percent": est("disco_percent"),
                 "iops_total": est("disco_iops_total"),
@@ -1582,7 +1593,7 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
 
 def montar_gold(df, processos_ram=None):
     """Compatibilidade retroativa: retorna o documento dashboard estruturado."""
-    proc = {"cpu_top5": [], "ram": processos_ram or {"maior_uso": [], "maior_crescimento": []}}
+    proc = {"cpu_top5": [], "ram": processos_ram or {"maior_uso": [], "maior_crescimento": []}, "disco_top5": []}
     return montar_gold_estruturado(df, processos=proc)["dashboard"]
 
 
