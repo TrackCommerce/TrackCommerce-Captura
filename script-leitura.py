@@ -785,8 +785,9 @@ def processar_processos(caminhos_csv):
     Processa os CSVs de processos gerando:
       - cpu_top5: Top 5 processos por uso de CPU (Dashboards Geral e CPU do Analista)
       - ram: maior_uso e maior_crescimento (Dashboard de RAM do Analista)
+      - disco_top5: Top 5 processos por I/O de disco em MB/s (Dashboard de Disco do Analista)
     """
-    vazio = {"cpu_top5": [], "ram": {"maior_uso": [], "maior_crescimento": []}}
+    vazio = {"cpu_top5": [], "ram": {"maior_uso": [], "maior_crescimento": []}, "disco_top5": []}
     dfs = []
     for caminho in caminhos_csv:
         if os.path.isfile(caminho) and os.path.getsize(caminho) > 0:
@@ -805,6 +806,8 @@ def processar_processos(caminhos_csv):
     df["memory_rss_mb"] = pd.to_numeric(df.get("memory_rss_mb"), errors="coerce").fillna(0.0)
     df["memory_percent"] = pd.to_numeric(df.get("memory_percent"), errors="coerce").fillna(0.0)
     df["cpu_percent"] = pd.to_numeric(df.get("cpu_percent"), errors="coerce").fillna(0.0)
+    df["read_bytes"] = pd.to_numeric(df.get("read_bytes"), errors="coerce")
+    df["write_bytes"] = pd.to_numeric(df.get("write_bytes"), errors="coerce")
     df = df.dropna(subset=["pid", "_ts"]).sort_values("_ts")
 
     if df.empty:
@@ -845,6 +848,28 @@ def processar_processos(caminhos_csv):
         for r in top_cpu_df.to_dict(orient="records")
     ]
 
+    ativos = set(agrupado["pid"])
+    disco_top5 = []
+    for pid_val, g in df[df["pid"].astype(str).isin(ativos)].dropna(subset=["read_bytes", "write_bytes"]).groupby("pid"):
+        if len(g) < 2:
+            continue
+        dt_s = (g["_ts"].iloc[-1] - g["_ts"].iloc[-2]).total_seconds()
+        d_read = g["read_bytes"].iloc[-1] - g["read_bytes"].iloc[-2]
+        d_write = g["write_bytes"].iloc[-1] - g["write_bytes"].iloc[-2]
+        if dt_s <= 0 or d_read < 0 or d_write < 0:
+            continue
+        leitura = round(float(d_read / dt_s / BYTES_POR_MB), 2)
+        escrita = round(float(d_write / dt_s / BYTES_POR_MB), 2)
+        pid_str = str(int(pid_val)) if isinstance(pid_val, (int, float)) and float(pid_val).is_integer() else str(pid_val)
+        disco_top5.append({
+            "pid": pid_str,
+            "nome": para_texto(g["name"].iloc[-1]) or "desconhecido",
+            "leitura_mb_s": leitura,
+            "escrita_mb_s": escrita,
+            "total_mb_s": round(leitura + escrita, 2),
+        })
+    disco_top5 = sorted(disco_top5, key=lambda p: -p["total_mb_s"])[:5]
+
     cols_ram = ["pid", "processo", "cpu_percent", "ram_mb", "ram_percent", "tendencia_mb_h"]
     return {
         "cpu_top5": cpu_top5,
@@ -852,6 +877,7 @@ def processar_processos(caminhos_csv):
             "maior_uso": agrupado.nlargest(5, "ram_mb")[cols_ram].to_dict(orient="records"),
             "maior_crescimento": agrupado.nlargest(5, "tendencia_mb_h")[cols_ram].to_dict(orient="records"),
         },
+        "disco_top5": disco_top5,
     }
 
 
@@ -897,6 +923,7 @@ def processar_particoes(caminhos_csv):
             "livre_gb": round(float(livre) / BYTES_POR_GB, 2) if not pd.isna(livre) else None,
             "percent": round(float(pct), 2) if not pd.isna(pct) else None,
         })
+    resultado.sort(key=lambda p: -(p["percent"] or 0))
     return resultado
 
 
