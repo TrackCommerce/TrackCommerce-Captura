@@ -15,6 +15,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import math
+import random
 
 # Importação do dotenv para carregamento de configurações do arquivo .env
 try:
@@ -79,6 +81,10 @@ os.makedirs(DIR_BRONZE, exist_ok=True)
 # CONFIGURAÇÕES
 # ==========================================================================================
 
+SIMULAR_HISTORICO = os.getenv("SIMULAR_HISTORICO", "True").lower() in ("true", "1", "t", "yes")
+SIMULACAO_MESES = int(os.getenv("SIMULACAO_MESES", "24"))
+SIMULACAO_PAUSA_MES_S = int(os.getenv("SIMULACAO_PAUSA_MES_S", "20"))
+
 INTERVALO_COLETA = 1       # segundos de espera entre ciclos
 INTERVALO_CPU = 1          # segundos de medição do uso de CPU (bloqueante)
 TOP_PROCESSOS = 50         # quantos processos gravar por ciclo (0 = todos)
@@ -110,6 +116,8 @@ if _decl:
 GLOBALPING_TARGET = os.getenv("GLOBALPING_TARGET", "").strip()
 GLOBALPING_REGIAO = os.getenv("GLOBALPING_REGIAO", "BR").strip()
 INTERVALO_GLOBALPING_S = int(os.getenv("INTERVALO_GLOBALPING_S", "900"))
+
+
 
 
 # ==========================================================================================
@@ -297,8 +305,8 @@ print(f"Identificador da Máquina: {mach_uuid} (canônico: {identificador_canoni
 
 #Para testar localmente:
 #registro_agente = {
- #   "id_empresa": 1,
-  #  "empresa": "Teste Local"
+#   "id_empresa": 1,
+#    "empresa": "Teste Local"
 #}
 
 
@@ -876,6 +884,348 @@ def coletar_ciclo():
           f"Disco Raiz={d_root_pct}% | Conexões={len(conexoes_detalhadas)} | Processos={len(processos)}")
     return data_str
 
+    # ==========================================================================================
+# SIMULAÇÃO HISTÓRICA (ÚLTIMOS 24 MESES - CAPTURA DE 3 EM 3 MIN)
+# ==========================================================================================
+
+def GerarAlerta(dia):
+    """
+    Aleatoriza quais componentes terão alerta no dia.
+    Retorna mapa no formato: [CPU, RAM, DISCO, REDE, DOWNTIME]
+    Valores com 1 geram alerta (ou downtime de 24 min) naquele dia.
+    """
+    return [
+        1 if random.random() < 0.18 else 0,  # CPU
+        1 if random.random() < 0.15 else 0,  # RAM
+        1 if random.random() < 0.12 else 0,  # DISCO
+        1 if random.random() < 0.15 else 0,  # REDE
+        1 if random.random() < 0.05 else 0,  # DOWNTIME (24 min)
+    ]
+
+
+def _fator_horario(hora_decimal):
+    """Curva suave que simula maior carga no horário comercial (pico ~14h)."""
+    return 0.5 + 0.5 * math.sin((hora_decimal - 8.0) * math.pi / 12.0)
+
+
+def GerarAlertaCPU(em_alerta, hora_decimal, vcpus):
+    """Gera métricas de CPU ao longo do dia (alto uso se em_alerta == 1)."""
+    fator = _fator_horario(hora_decimal)
+    if em_alerta:
+        cpu_pct = round(min(99.5, max(78.0, 82.0 + fator * 14.0 + random.uniform(-3.0, 3.5))), 1)
+        load_1m = round(vcpus * random.uniform(0.95, 1.45), 2)
+    else:
+        cpu_pct = round(min(68.0, max(8.0, 18.0 + fator * 26.0 + random.uniform(-4.0, 4.0))), 1)
+        load_1m = round(vcpus * random.uniform(0.15, 0.55), 2)
+
+    por_nucleo = [round(min(100.0, max(1.0, cpu_pct + random.uniform(-6.0, 6.0))), 1) for _ in range(vcpus)]
+    return {
+        "cpu_percent": cpu_pct,
+        "cpu_por_nucleo": "|".join(str(v) for v in por_nucleo),
+        "load_1m": load_1m,
+        "load_5m": round(load_1m * random.uniform(0.9, 1.05), 2),
+        "load_15m": round(load_1m * random.uniform(0.85, 1.0), 2),
+    }
+
+
+def GerarAlertaRAM(em_alerta, hora_decimal, ram_total, swap_total):
+    """Gera métricas de RAM e Swap ao longo do dia (alto uso se em_alerta == 1)."""
+    fator = _fator_horario(hora_decimal)
+    if em_alerta:
+        ram_pct = round(min(97.5, max(76.0, 80.0 + fator * 13.0 + random.uniform(-2.0, 2.5))), 1)
+        swap_pct = round(min(85.0, max(20.0, 35.0 + fator * 35.0 + random.uniform(-4.0, 4.0))), 1)
+        delta_sin = int(random.uniform(1.5, 4.0) * (1024 ** 2) * 180)
+        delta_sout = int(random.uniform(3.0, 7.5) * (1024 ** 2) * 180)
+    else:
+        ram_pct = round(min(68.0, max(28.0, 38.0 + fator * 18.0 + random.uniform(-3.0, 3.0))), 1)
+        swap_pct = round(random.uniform(2.0, 12.0), 1)
+        delta_sin = int(random.uniform(0.0, 0.2) * (1024 ** 2) * 180)
+        delta_sout = int(random.uniform(0.0, 0.3) * (1024 ** 2) * 180)
+
+    ram_used = int(ram_total * (ram_pct / 100.0))
+    ram_avail = max(0, ram_total - ram_used)
+    swap_used = int(swap_total * (swap_pct / 100.0))
+    swap_free = max(0, swap_total - swap_used)
+
+    return {
+        "ram_total": ram_total,
+        "ram_available": ram_avail,
+        "ram_used": ram_used,
+        "ram_free": ram_avail,
+        "ram_percent": ram_pct,
+        "swap_total": swap_total,
+        "swap_used": swap_used,
+        "swap_free": swap_free,
+        "swap_percent": swap_pct,
+        "delta_sin": delta_sin,
+        "delta_sout": delta_sout,
+    }
+
+
+def GerarAlertaDisco(em_alerta, hora_decimal, disk_total):
+    """Gera métricas de Disco e I/O ao longo do dia (alto uso se em_alerta == 1)."""
+    fator = _fator_horario(hora_decimal)
+    if em_alerta:
+        disk_pct = round(min(97.0, max(85.0, 86.0 + fator * 8.0 + random.uniform(-1.0, 1.5))), 1)
+        delta_read_b = int(random.uniform(40, 120) * (1024 ** 2) * 180)
+        delta_write_b = int(random.uniform(50, 150) * (1024 ** 2) * 180)
+        delta_ops = random.randint(15000, 45000)
+        delta_time_ms = random.randint(40000, 120000)
+    else:
+        disk_pct = round(min(70.0, max(35.0, 48.0 + fator * 6.0 + random.uniform(-1.0, 1.0))), 1)
+        delta_read_b = int(random.uniform(2, 12) * (1024 ** 2) * 180)
+        delta_write_b = int(random.uniform(3, 15) * (1024 ** 2) * 180)
+        delta_ops = random.randint(1200, 5000)
+        delta_time_ms = random.randint(800, 4000)
+
+    disk_used = int(disk_total * (disk_pct / 100.0))
+    disk_free = max(0, disk_total - disk_used)
+
+    return {
+        "disk_root_total": disk_total,
+        "disk_root_used": disk_used,
+        "disk_root_free": disk_free,
+        "disk_root_percent": disk_pct,
+        "delta_read_count": delta_ops,
+        "delta_write_count": delta_ops,
+        "delta_read_bytes": delta_read_b,
+        "delta_write_bytes": delta_write_b,
+        "delta_read_time": delta_time_ms,
+        "delta_write_time": delta_time_ms,
+    }
+
+
+def GerarAlertaRede(em_alerta, hora_decimal):
+    """Gera métricas de Rede ao longo do dia (alto tráfego/perda se em_alerta == 1)."""
+    fator = _fator_horario(hora_decimal)
+    if em_alerta:
+        recv_mb_min = round(180.0 + fator * 140.0 + random.uniform(-20.0, 35.0), 3)
+        sent_mb_min = round(140.0 + fator * 110.0 + random.uniform(-15.0, 25.0), 3)
+        delta_drop = random.randint(40, 220)
+        delta_err = random.randint(10, 60)
+        latencia_ms = round(random.uniform(120.0, 320.0), 2)
+        perda_pct = round(random.uniform(3.0, 12.0), 2)
+        established = random.randint(350, 900)
+    else:
+        recv_mb_min = round(15.0 + fator * 30.0 + random.uniform(-5.0, 8.0), 3)
+        sent_mb_min = round(10.0 + fator * 25.0 + random.uniform(-4.0, 6.0), 3)
+        delta_drop = random.randint(0, 2)
+        delta_err = 0
+        latencia_ms = round(random.uniform(12.0, 38.0), 2)
+        perda_pct = 0.0
+        established = random.randint(40, 180)
+
+    return {
+        "network_recv_mb_min": recv_mb_min,
+        "network_sent_mb_min": sent_mb_min,
+        "delta_bytes_recv": int(recv_mb_min * (1024 ** 2) * 3),  # 3 minutos
+        "delta_bytes_sent": int(sent_mb_min * (1024 ** 2) * 3),
+        "delta_packets_recv": random.randint(8000, 40000),
+        "delta_packets_sent": random.randint(6000, 35000),
+        "delta_drop": delta_drop,
+        "delta_err": delta_err,
+        "net_established": established,
+        "net_time_wait": random.randint(10, 80),
+        "net_close_wait": random.randint(0, 15),
+        "globalping_latencia_ms": latencia_ms,
+        "globalping_perda_pct": perda_pct,
+    }
+
+
+def _meses_anteriores(qtd_meses):
+    """Retorna lista de tuplas (ano, mes) dos últimos N meses em ordem cronológica."""
+    hoje = datetime.date.today()
+    ano, mes = hoje.year, hoje.month
+    lista = []
+    for _ in range(qtd_meses):
+        lista.append((ano, mes))
+        mes -= 1
+        if mes == 0:
+            mes = 12
+            ano -= 1
+    return list(reversed(lista))
+
+
+def executar_simulacao_24_meses():
+    """
+    Simula os últimos 24 meses (captura de 3 em 3 min), 1 mês a cada 20 segundos.
+    Grava no padrão Bronze particionado por dia e envia ao S3 se AWS_ENVIAR=True.
+    """
+    print(f"\n{'=' * 100}\nINICIANDO SIMULAÇÃO HISTÓRICA ({SIMULACAO_MESES} MESES | 1 MÊS A CADA {SIMULACAO_PAUSA_MES_S}s)\n{'=' * 100}")
+
+    vcpus = int(psutil.cpu_count(logical=True) or 4)
+    vcpus_fis = int(psutil.cpu_count(logical=False) or max(1, vcpus // 2))
+    ram_total = psutil.virtual_memory().total
+    swap_total = psutil.swap_memory().total or (4 * (1024 ** 3))
+    try:
+        disk_total = psutil.disk_usage(os.path.abspath(os.sep)).total
+    except Exception:
+        disk_total = 100 * (1024 ** 3)
+
+    md = obter_metadados_ec2()
+    ec2_ok = md.get("_ec2_metadata_ok", False)
+    boot_ts = psutil.boot_time()
+    hoje = datetime.date.today()
+
+    # Contadores acumulados para manter coerência nos deltas da ETL
+    acum = {
+        "swap_sin": 0, "swap_sout": 0,
+        "d_rc": 0, "d_wc": 0, "d_rb": 0, "d_wb": 0, "d_rt": 0, "d_wt": 0,
+        "n_bs": 0, "n_br": 0, "n_ps": 0, "n_pr": 0, "n_err": 0, "n_drop": 0,
+    }
+
+    meses = _meses_anteriores(SIMULACAO_MESES)
+
+    for idx_mes, (ano, mes) in enumerate(meses, start=1):
+        primeiro_dia = datetime.date(ano, mes, 1)
+        prox_mes = datetime.date(ano + 1, 1, 1) if mes == 12 else datetime.date(ano, mes + 1, 1)
+        ultimo_dia = min(prox_mes - datetime.timedelta(days=1), hoje - datetime.timedelta(days=1))
+
+        if primeiro_dia > ultimo_dia:
+            continue
+
+        print(f"\n[SIMULAÇÃO {idx_mes}/{len(meses)}] Gerando mês {ano}-{mes:02d} ({primeiro_dia} até {ultimo_dia})...")
+        dia_atual = primeiro_dia
+
+        while dia_atual <= ultimo_dia:
+            mapa = GerarAlerta(dia_atual)  # [CPU, RAM, DISCO, REDE, DOWNTIME]
+            alerta_cpu, alerta_ram, alerta_disco, alerta_rede, tem_downtime = mapa
+
+            # Se DOWNTIME == 1, sorteia janela de 24 min sem captura
+            downtime_ini = random.randint(480, 1320) if tem_downtime else -1
+            downtime_fim = downtime_ini + 24 if tem_downtime else -1
+
+            linhas_sistema = []
+            for minuto_dia in range(0, 1440, 3):  # de 3 em 3 minutos
+                if tem_downtime and downtime_ini <= minuto_dia < downtime_fim:
+                    continue
+
+                hora = minuto_dia // 60
+                minuto = minuto_dia % 60
+                hora_dec = minuto_dia / 60.0
+                ts = f"{dia_atual.strftime('%Y-%m-%d')} {hora:02d}:{minuto:02d}:00"
+
+                c = GerarAlertaCPU(alerta_cpu, hora_dec, vcpus)
+                r = GerarAlertaRAM(alerta_ram, hora_dec, ram_total, swap_total)
+                d = GerarAlertaDisco(alerta_disco, hora_dec, disk_total)
+                n = GerarAlertaRede(alerta_rede, hora_dec)
+
+                acum["swap_sin"] += r["delta_sin"]
+                acum["swap_sout"] += r["delta_sout"]
+                acum["d_rc"] += d["delta_read_count"]
+                acum["d_wc"] += d["delta_write_count"]
+                acum["d_rb"] += d["delta_read_bytes"]
+                acum["d_wb"] += d["delta_write_bytes"]
+                acum["d_rt"] += d["delta_read_time"]
+                acum["d_wt"] += d["delta_write_time"]
+                acum["n_bs"] += n["delta_bytes_sent"]
+                acum["n_br"] += n["delta_bytes_recv"]
+                acum["n_ps"] += n["delta_packets_sent"]
+                acum["n_pr"] += n["delta_packets_recv"]
+                acum["n_err"] += n["delta_err"]
+                acum["n_drop"] += n["delta_drop"]
+
+                dados = {
+                    "identifier": mach_uuid,
+                    "enterprise_identifier": registro_agente.get("id_empresa"),
+                    "enterprise_reason": registro_agente.get("empresa"),
+                    "vm_nome": platform.node(),
+                    "timestamp": ts,
+                    "hostname": platform.node(),
+                    "os": platform.system(),
+                    "platform": platform.platform(),
+                    "region": regiao_instancia,
+                    "boot_time": boot_ts,
+                    "vcpus": vcpus,
+                    "ram_gb": round(ram_total / (1024 ** 3), 2),
+                    "disk_gb": round(disk_total / (1024 ** 3), 2),
+                    "ec2_instance_id": md.get("ec2_instance_id"),
+                    "ec2_instance_type": md.get("ec2_instance_type"),
+                    "ec2_availability_zone": md.get("ec2_availability_zone"),
+                    "ec2_region": md.get("ec2_region"),
+                    "ec2_tenancy": md.get("ec2_tenancy"),
+                    "ec2_operating_system": "Windows" if platform.system().lower().startswith("win") else "Linux",
+                    "hardware_payload_source": "imds" if ec2_ok else "local_psutil",
+                    "declared_monthly_cost": DECLARED_MONTHLY_COST,
+
+                    # CPU
+                    "cpu_percent": c["cpu_percent"],
+                    "cpu_por_nucleo": c["cpu_por_nucleo"],
+                    "cpu_count_logical": vcpus,
+                    "cpu_count_physical": vcpus_fis,
+                    "process_count": random.randint(90, 180),
+                    "thread_count": random.randint(600, 1400),
+                    "load_1m": c["load_1m"],
+                    "load_5m": c["load_5m"],
+                    "load_15m": c["load_15m"],
+
+                    # RAM & Swap
+                    "ram_total": r["ram_total"],
+                    "ram_available": r["ram_available"],
+                    "ram_used": r["ram_used"],
+                    "ram_free": r["ram_free"],
+                    "ram_percent": r["ram_percent"],
+                    "swap_total": r["swap_total"],
+                    "swap_used": r["swap_used"],
+                    "swap_free": r["swap_free"],
+                    "swap_percent": r["swap_percent"],
+                    "swap_sin": acum["swap_sin"],
+                    "swap_sout": acum["swap_sout"],
+
+                    # Disco
+                    "disk_root_total": d["disk_root_total"],
+                    "disk_root_used": d["disk_root_used"],
+                    "disk_root_free": d["disk_root_free"],
+                    "disk_root_percent": d["disk_root_percent"],
+                    "disk_read_count": acum["d_rc"],
+                    "disk_write_count": acum["d_wc"],
+                    "disk_read_bytes": acum["d_rb"],
+                    "disk_write_bytes": acum["d_wb"],
+                    "disk_read_time": acum["d_rt"],
+                    "disk_write_time": acum["d_wt"],
+
+                    # Rede
+                    "network_bytes_sent": acum["n_bs"],
+                    "network_bytes_recv": acum["n_br"],
+                    "network_packets_sent": acum["n_ps"],
+                    "network_packets_recv": acum["n_pr"],
+                    "network_errin": acum["n_err"],
+                    "network_errout": 0,
+                    "network_dropin": acum["n_drop"],
+                    "network_dropout": 0,
+                    "network_recv_mb_min": n["network_recv_mb_min"],
+                    "network_sent_mb_min": n["network_sent_mb_min"],
+                    "net_conn_total": n["net_established"] + n["net_time_wait"] + n["net_close_wait"],
+                    "net_established": n["net_established"],
+                    "net_time_wait": n["net_time_wait"],
+                    "net_close_wait": n["net_close_wait"],
+                    "net_none": 0,
+                    "net_outros": 0,
+
+                    # Globalping
+                    "ec2_public_ip": md.get("ec2_public_ip"),
+                    "globalping_regiao": GLOBALPING_REGIAO,
+                    "globalping_target": GLOBALPING_TARGET or md.get("ec2_public_ip"),
+                    "globalping_latencia_ms": n["globalping_latencia_ms"],
+                    "globalping_perda_pct": n["globalping_perda_pct"],
+                    "globalping_perda_pacotes": int(n["globalping_perda_pct"]),
+                }
+                linhas_sistema.append([dados.get(col) for col in HEADER_SISTEMA])
+
+            data_str, caminhos = obter_caminhos_dia(dia_atual.strftime("%Y-%m-%d"))
+            gravar_csv(caminhos["sistema"], HEADER_SISTEMA, linhas_sistema)
+            if AWS_ENVIAR:
+                enviar_arquivos_s3(data_str)
+
+            dia_atual += datetime.timedelta(days=1)
+
+        print(f"[SIMULAÇÃO {idx_mes}/{len(meses)}] Mês {ano}-{mes:02d} concluído.")
+        if idx_mes < len(meses):
+            print(f"Aguardando {SIMULACAO_PAUSA_MES_S}s para o próximo mês...")
+            time.sleep(SIMULACAO_PAUSA_MES_S)
+
+    print(f"\n{'=' * 100}\nSIMULAÇÃO CONCLUÍDA! Iniciando captura padrão em tempo real...\n{'=' * 100}\n")
+
 
 # início captura
 
@@ -894,6 +1244,9 @@ Envio ao S3: {"ATIVADO" if AWS_ENVIAR else "desativado"}
 dia_atual_coleta = datetime.datetime.now().strftime("%Y-%m-%d")
 
 try:
+    if SIMULAR_HISTORICO:
+        executar_simulacao_24_meses()
+
     for _ in psutil.process_iter(["cpu_percent"]):
         pass
 
