@@ -641,7 +641,9 @@ def transformar_dataframe(df_bronze, empresa):
         "ec2_public_ip": df["ec2_public_ip"].apply(para_texto) if "ec2_public_ip" in df.columns else None,
         "ec2_instance_type": df["ec2_instance_type"].apply(para_texto) if "ec2_instance_type" in df.columns else None,
         "ec2_region": df["ec2_region"].apply(para_texto) if "ec2_region" in df.columns else None,
+        "ec2_tenancy": df["ec2_tenancy"].apply(para_texto) if "ec2_tenancy" in df.columns else None,
         "ec2_operating_system": df["ec2_operating_system"].apply(para_texto) if "ec2_operating_system" in df.columns else None,
+        "ec2_preinstalled_sw": df["ec2_preinstalled_sw"].apply(para_texto) if "ec2_preinstalled_sw" in df.columns else None,
         "ec2_license_model": df["ec2_license_model"].apply(para_texto) if "ec2_license_model" in df.columns else None,
         "globalping_regiao": df["globalping_regiao"].apply(para_texto) if "globalping_regiao" in df.columns else None,
         "globalping_target": df["globalping_target"].apply(para_texto) if "globalping_target" in df.columns else None,
@@ -1298,6 +1300,18 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
         "total_registros": int(len(df)),
         "janela_desvio_padrao": JANELA_DESVIO,
     }
+    bloco_infra = {
+        "vcpus": ult("vcpus") or ult("cpu_nucleos_logicos"),
+        "ram_gb": ult("ram_gb") or ult("ram_total_gb"),
+        "disk_gb": ult("disk_gb") or ult("disco_total_gb"),
+        "ec2_instance_type": ult("ec2_instance_type"),
+        "ec2_region": ult("ec2_region"),
+        "ec2_operating_system": ult("ec2_operating_system") or ult("os"),
+        "ec2_tenancy": ult("ec2_tenancy"),
+        "ec2_preinstalled_sw": ult("ec2_preinstalled_sw"),
+        "ec2_license_model": ult("ec2_license_model"),
+        "declared_monthly_cost": ult("declared_monthly_cost"),
+    }
 
     cpu_atual = {
         "uso_percent": ult("cpu_percent"),
@@ -1392,6 +1406,7 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
     gold_atual = {
         "empresa": bloco_empresa,
         "maquina": bloco_maquina,
+        "infra": bloco_infra,
         "cpu": {
             "atual": cpu_atual,
             "processos_top5": proc_cpu,
@@ -1420,6 +1435,7 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
     gold_dashboard = {
         "empresa": bloco_empresa,
         "maquina": bloco_maquina,
+        "infra": bloco_infra,
         "janelas_15m": janelas_geral,
         "cpu": {
             "atual": cpu_atual,
@@ -1475,6 +1491,7 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
     gold_historico = {
         "empresa": bloco_empresa,
         "maquina": bloco_maquina,
+        "infra": bloco_infra,
         "data_referencia": data_ref,
         "cpu": {
             "historico": historico(df_dia, [

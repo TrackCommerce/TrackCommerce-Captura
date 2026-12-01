@@ -165,3 +165,70 @@ Acesse **Configuration → General configuration → Edit**:
 3. Verifique:
    - **Bucket Silver:** `<id_empresa>/<identificador>/<YYYY-MM-DD>/<identificador>_sistema.csv`
    - **Bucket Gold:** `<id_empresa>/<identificador>/atual.json`, `dashboard.json` e `historico/<YYYY-MM-DD>.json`.
+
+---
+
+## Execução Diária do `pricing.py` com Docker e Cron
+
+O script `pricing.py` executa em modo **one-shot** (1 ciclo por acionamento): quando `AWS_BUCKET_GOLD` está configurado, lê os arquivos Gold diretamente do S3 em **memória RAM** (sem baixar arquivos para disco), calcula os custos de infraestrutura e impacto de downtime apenas para servidores de empresas válidas e ativas, e grava no próprio **Bucket Gold**:
+- `<id_empresa>/precificacao_<YYYY-MM-DD>.json` *(arquivo diário de precificação por empresa)*
+- `<id_empresa>/pricing_history.json` *(histórico consolidado de preços por empresa, atualizado de forma idempotente por data)*
+
+### Variáveis de Ambiente Necessárias
+
+| Variável | Obrigatória | Descrição / Exemplo |
+| --- | :---: | --- |
+| `AWS_BUCKET_GOLD` | Sim (nuvem) | Nome do Bucket S3 Gold (ex.: `trackcommerce-gold`) |
+| `GOLD_PREFIX` | Não | Prefixo opcional no Gold onde o motor Java publica `<empresa>/alertas.json` |
+| `AWS_REGION` | Recomendada | Região AWS padrão (ex.: `us-east-1`) |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | Opcional | Necessárias apenas fora de EC2/ECS com IAM Role |
+| `API_BASE_URL` | Recomendada | URL da API Express (`GET /agente/instancias`) para consultar o MySQL via HTTP |
+| `API_INTERNAL_KEY` | Recomendada | Chave secreta compartilhada com a API Express (`X-API-KEY`) |
+| `DB_HOST`, `DB_USER`, `DB_PASS`, `DB_NAME`, `DB_PORT` | Opcional | Fallback direto ao MySQL caso `API_BASE_URL` não seja informado |
+| `REPORT_DATE` | Não | Data `YYYY-MM-DD` a processar (padrão: dia anterior) |
+| `DEFAULT_VALUE_PER_ESTABLISHED` | Não | Valor padrão por conexão `ESTABLISHED` caso não haja consulta ao BD (padrão: `0.001`) |
+
+### Exemplo de `Dockerfile` com `cron` diário
+
+```dockerfile
+FROM python:3.12-slim
+
+WORKDIR /app
+
+# Instala cron e dependências mínimas do pricing.py
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cron tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV TZ=America/Sao_Paulo
+
+RUN pip install --no-cache-dir boto3 mysql-connector-python python-dotenv
+
+COPY pricing.py /app/pricing.py
+
+# Agenda execução única diária às 01:00 da manhã (redireciona logs para stdout do container)
+RUN echo "0 1 * * * root /usr/local/bin/python /app/pricing.py >> /proc/1/fd/1 2>> /proc/1/fd/2" > /etc/cron.d/trackcommerce-pricing \
+    && chmod 0644 /etc/cron.d/trackcommerce-pricing
+
+CMD ["cron", "-f"]
+```
+
+### Build e Execução do Container
+
+```bash
+# Build da imagem
+docker build -t trackcommerce-pricing .
+
+# Subir com agendamento diário via cron (passando variáveis de ambiente)
+docker run -d --name trackcommerce-pricing \
+  --env-file .env \
+  trackcommerce-pricing
+
+# Execução avulsa manual (one-shot) para testar sem esperar o cron
+docker run --rm --env-file .env trackcommerce-pricing python /app/pricing.py
+
+# Execução avulsa para uma data específica
+docker run --rm --env-file .env trackcommerce-pricing python /app/pricing.py --date 2026-11-29
+```
+
+> **Permissões IAM recomendadas:** `s3:ListBucket` e `s3:GetObject` no Bucket Gold, `s3:PutObject` no Bucket Gold (para gravar `precificacao_<YYYY-MM-DD>.json` e `pricing_history.json`) e `pricing:GetProducts` na AWS Price List API (`us-east-1`).
