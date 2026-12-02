@@ -21,8 +21,6 @@
 ==========================================================================================
 """
 
-
-
 import glob
 import json
 import os
@@ -31,7 +29,7 @@ import shutil
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import quote, unquote_plus
 
 import pandas as pd
@@ -81,6 +79,16 @@ BYTES_POR_MB = 1024 ** 2
 LIMITE_RAM_ATENCAO = 70.0
 LIMITE_RAM_CRITICO = 85.0
 LIMITE_DISCO_CRITICO = 80.0
+
+# Parâmetros da dashboard de RAM
+RAM_PREVISAO_JANELA_H = 2          # a projeção usa só as últimas 2h
+RAM_PREVISAO_MIN_PONTOS = 10       # menos que isso => "calculando"
+RAM_PREVISAO_INCLINACAO_MIN = 0.5  # pontos percentuais por hora; abaixo disso => "estável"
+RAM_ALERTA_FOLGA_MIN = 10          # alertas separados por menos de 10 min contam como o mesmo
+RAM_TENDENCIA_RAPIDA_MB_H = 100.0  # >= 100 MB/h  => subindo rápido (↑)
+RAM_TENDENCIA_LENTA_MB_H = 10.0    # >= 10 MB/h   => subindo devagar (↗) | <= -10 => caindo (↘)
+RAM_MIN_PONTOS_TENDENCIA = 10      # processo com menos de 10 minutos de dados => estável
+SWAP_ATIVO_MB_S = 1.0              # swap-out médio (últimos 5 min) acima disso = troca ativa
 
 COLUNAS_OBRIGATORIAS = ["identifier", "timestamp"]
 
@@ -246,11 +254,11 @@ def consultar_instancia_api(identificador):
 def resolver_metadados_empresa(identificador, df_bronze, mapa_bd=None, prefixo_empresa=None):
     """
     Resolve vínculo instância -> empresa em ordem de autoridade:
-      1. API Express (Via 2 -> MySQL autoritativo)
-      2. Mapa direto do MySQL (quando DB_HOST configurado em uso local)
-      3. Metadados do próprio CSV Bronze
-      4. Prefixo da empresa no caminho S3
-      5. Fallback padrão
+    1. API Express (Via 2 -> MySQL autoritativo)
+    2. Mapa direto do MySQL (quando DB_HOST configurado em uso local)
+    3. Metadados do próprio CSV Bronze
+    4. Prefixo da empresa no caminho S3
+    5. Fallback padrão
     """
     info_api = consultar_instancia_api(identificador) or {}
     info_bd = (mapa_bd or {}).get(identificador, {})
@@ -331,6 +339,7 @@ def carregar_maquinas_bd():
     finally:
         conexao.close()
 
+
 # UTILITÁRIOS PANDAS / JSON
 
 def para_texto(valor):
@@ -344,6 +353,7 @@ def normalizar_identificador(valor):
     texto = para_texto(valor)
     return texto.lower().replace("-", "").replace("_", "") if texto else ""
 
+
 def nome_seguro(texto):
     return "".join(c if c.isalnum() or c in "-_" else "_" for c in str(texto))[:120]
 
@@ -355,16 +365,15 @@ def col_num(df, coluna):
     return pd.to_numeric(df[coluna].astype(str).str.replace(",", ".", regex=False), errors="coerce")
 
 
- 
 def col_pos(df, coluna):
     s = col_num(df, coluna)
     return s.where(s >= 0)
- 
+
+
 def dividir(a, b):
     if a is None or b is None or b == 0:
         return None
     return a / b
- 
 
 
 def col_pct(df, coluna):
@@ -444,6 +453,7 @@ def estatisticas_serie(serie):
         "desvio_padrao": round(float(s.std(ddof=0)), 3) if len(s) >= 2 else None,
         f"desvio_padrao_ultimos_{JANELA_DESVIO}": round(float(ultimos.std(ddof=0)), 3) if len(ultimos) >= 2 else None,
     }
+
 
 # LEITURA BRONZE (PANDAS)
 
@@ -553,9 +563,7 @@ def transformar_dataframe(df_bronze, empresa):
     out = pd.DataFrame({
         "empresa_id": empresa["empresa_id"],
         "empresa_nome": empresa["empresa_nome"],
- 
         "identifier": df["identifier"].apply(para_texto),
- 
         "vm_nome": empresa.get("vm_nome"),
         "hostname": df["hostname"].apply(para_texto) if "hostname" in df.columns else None,
         "os": df["os"].apply(para_texto) if "os" in df.columns else None,
@@ -665,6 +673,7 @@ def transformar_dataframe(df_bronze, empresa):
 
     return out
 
+
 # CÁLCULOS DA DASHBOARD DE RAM (PANDAS)
 
 def calcular_proximo_pico(caminho_eventos=ARQUIVO_EVENTOS):
@@ -696,59 +705,239 @@ def calcular_proximo_pico(caminho_eventos=ARQUIVO_EVENTOS):
     return proximo
 
 
-def calcular_previsao_ram(df, janela=30):
-    sub = df[["timestamp", "ram_percent"]].tail(janela).copy()
-    sub["_ts"] = pd.to_datetime(sub["timestamp"], errors="coerce")
-    sub["ram_percent"] = pd.to_numeric(sub["ram_percent"], errors="coerce")
-    sub = sub.dropna(subset=["_ts", "ram_percent"])
+def calcular_previsao_ram(df, janela_horas=RAM_PREVISAO_JANELA_H, min_pontos=RAM_PREVISAO_MIN_PONTOS,
+                          inclinacao_min=RAM_PREVISAO_INCLINACAO_MIN):
+    """
+    Tempo estimado até o limite crítico de RAM.
+      1) regressão linear do uso (%) nas últimas `janela_horas` horas -> inclinação (pontos/hora)
+      2) "uso suavizado" = valor da reta no instante mais recente
+      3) minutos = (limite crítico - uso suavizado) / inclinação * 60
 
-    if len(sub) < 2:
-        return {"minutos_ate_critico": None, "status": "estavel", "taxa_pct_por_hora": 0.0, "projecao_percent": None}
-
-    xs = (sub["_ts"] - sub["_ts"].iloc[0]).dt.total_seconds() / 60.0
-    ys = sub["ram_percent"]
-
-    den = ((xs - xs.mean()) ** 2).sum()
-    inclinacao = float(((xs - xs.mean()) * (ys - ys.mean())).sum() / den) if den > 0 else 0.0
-    atual = float(ys.iloc[-1])
-
-    if atual >= LIMITE_RAM_CRITICO:
-        return {"minutos_ate_critico": 0, "status": "critico", "taxa_pct_por_hora": round(inclinacao * 60, 2), "projecao_percent": atual}
-    if inclinacao <= 0.001:
-        return {"minutos_ate_critico": None, "status": "estavel", "taxa_pct_por_hora": round(inclinacao * 60, 2), "projecao_percent": atual}
-
-    minutos = (LIMITE_RAM_CRITICO - atual) / inclinacao
-    status = "critico" if minutos <= 30 else ("atencao" if minutos <= 60 else "seguro")
-    return {
-        "minutos_ate_critico": round(minutos),
-        "status": status,
-        "taxa_pct_por_hora": round(inclinacao * 60, 2),
-        "projecao_percent": LIMITE_RAM_CRITICO,
+    Mantém as chaves antigas (status, minutos_ate_critico, taxa_pct_por_hora, projecao_percent)
+    e acrescenta `estado`: calculando | estavel | estimado | mais_de_24h | limite_atingido.
+    """
+    saida = {
+        "estado": "calculando",
+        "status": "estavel",
+        "minutos_ate_critico": None,
+        "taxa_pct_por_hora": 0.0,
+        "uso_suavizado": None,
+        "projecao_percent": None,
+        "limite_alvo": LIMITE_RAM_CRITICO,
+        "janela_horas": janela_horas,
+        "pontos": 0,
     }
-
-
-def contar_alertas_ram_24h(df):
-    if df.empty:
-        return {"total": 0, "atencao": 0, "critico": 0}
+    if df is None or df.empty or not {"timestamp", "ram_percent"}.issubset(df.columns):
+        return saida
 
     sub = df[["timestamp", "ram_percent"]].copy()
     sub["_ts"] = pd.to_datetime(sub["timestamp"], errors="coerce")
     sub["ram_percent"] = pd.to_numeric(sub["ram_percent"], errors="coerce")
-    sub = sub.dropna(subset=["_ts", "ram_percent"])
+    sub = sub.dropna(subset=["_ts", "ram_percent"]).sort_values("_ts")
     if sub.empty:
-        return {"total": 0, "atencao": 0, "critico": 0}
+        return saida
 
-    limite_24h = sub["_ts"].max() - pd.Timedelta(hours=24)
-    sub = sub[sub["_ts"] >= limite_24h]
+    sub = sub[sub["_ts"] >= sub["_ts"].max() - pd.Timedelta(hours=janela_horas)]
+    saida["pontos"] = int(len(sub))
+    if len(sub) < min_pontos:
+        return saida
 
-    estados = pd.Series("normal", index=sub.index)
-    estados = estados.mask(sub["ram_percent"] >= LIMITE_RAM_ATENCAO, "atencao")
-    estados = estados.mask(sub["ram_percent"] >= LIMITE_RAM_CRITICO, "critico")
+    xs = (sub["_ts"] - sub["_ts"].iloc[0]).dt.total_seconds() / 3600.0
+    ys = sub["ram_percent"]
+    den = float(((xs - xs.mean()) ** 2).sum())
+    if den <= 0:
+        return saida
 
-    transicoes = estados[estados != estados.shift(1)]
-    atencao = int((transicoes == "atencao").sum())
-    critico = int((transicoes == "critico").sum())
-    return {"total": atencao + critico, "atencao": atencao, "critico": critico}
+    a = float(((xs - xs.mean()) * (ys - ys.mean())).sum() / den)
+    b = float(ys.mean() - a * xs.mean())
+    atual = max(0.0, min(100.0, a * float(xs.iloc[-1]) + b))
+
+    saida.update(
+        taxa_pct_por_hora=round(a, 2),
+        uso_suavizado=round(atual, 1),
+        projecao_percent=LIMITE_RAM_CRITICO,
+    )
+
+    if atual >= LIMITE_RAM_CRITICO:
+        saida.update(estado="limite_atingido", status="critico", minutos_ate_critico=0)
+        return saida
+    if a < inclinacao_min:
+        saida.update(estado="estavel", status="estavel")
+        return saida
+
+    minutos = (LIMITE_RAM_CRITICO - atual) / a * 60.0
+    if minutos > 24 * 60:
+        saida.update(estado="mais_de_24h", status="seguro")
+        return saida
+
+    status = "critico" if minutos <= 30 else ("atencao" if minutos <= 60 else "seguro")
+    saida.update(estado="estimado", status=status, minutos_ate_critico=int(round(minutos)))
+    return saida
+
+
+def contar_alertas_ram_24h(df, folga_min=RAM_ALERTA_FOLGA_MIN):
+    """
+    Conta episódios de alerta de RAM nas últimas 24h, agrupando oscilações
+    separadas por menos de `folga_min` minutos no mesmo episódio.
+    """
+    resultado = {
+        "total": 0, "atencao": 0, "critico": 0,
+        "limites": {"atencao": LIMITE_RAM_ATENCAO, "critico": LIMITE_RAM_CRITICO},
+        "episodios": [],
+    }
+    if df is None or df.empty or not {"timestamp", "ram_percent"}.issubset(df.columns):
+        return resultado
+
+    sub = df[["timestamp", "ram_percent"]].copy()
+    sub["_ts"] = pd.to_datetime(sub["timestamp"], errors="coerce")
+    sub["ram_percent"] = pd.to_numeric(sub["ram_percent"], errors="coerce")
+    sub = sub.dropna(subset=["_ts", "ram_percent"]).sort_values("_ts")
+    if sub.empty:
+        return resultado
+    sub = sub[sub["_ts"] >= sub["_ts"].max() - pd.Timedelta(hours=24)]
+
+    acima = sub["ram_percent"] >= LIMITE_RAM_ATENCAO
+    bloco = (acima != acima.shift()).cumsum()
+    brutos = []
+    for _, g in sub[acima].groupby(bloco[acima]):
+        brutos.append([g["_ts"].iloc[0], g["_ts"].iloc[-1], float(g["ram_percent"].max())])
+
+    unidos = []
+    for ini, fim, pico in brutos:
+        if unidos and (ini - unidos[-1][1]) < pd.Timedelta(minutes=folga_min):
+            unidos[-1][1] = fim
+            unidos[-1][2] = max(unidos[-1][2], pico)
+        else:
+            unidos.append([ini, fim, pico])
+
+    critico = sum(1 for _, _, pico in unidos if pico >= LIMITE_RAM_CRITICO)
+    resultado.update(
+        total=len(unidos),
+        critico=critico,
+        atencao=len(unidos) - critico,
+        episodios=[
+            {
+                "inicio": ini.strftime("%Y-%m-%d %H:%M:%S"),
+                "fim": fim.strftime("%Y-%m-%d %H:%M:%S"),
+                "pico_percent": round(pico, 1),
+                "nivel": "critico" if pico >= LIMITE_RAM_CRITICO else "atencao",
+            }
+            for ini, fim, pico in unidos[-5:]
+        ],
+    )
+    return resultado
+
+
+def calcular_swap_sustentado(df, limite_mb_s=SWAP_ATIVO_MB_S):
+    """
+    Calcula há quantos minutos o swap-out está alto de forma sustentada
+    (média móvel de 5 min >= limite_mb_s).
+    """
+    saida = {"ativo": False, "minutos": 0, "limite_mb_s": limite_mb_s}
+    if df is None or df.empty or not {"timestamp", "swap_sout_mb_s"}.issubset(df.columns):
+        return saida
+
+    s = df[["timestamp", "swap_sout_mb_s"]].copy()
+    s["_ts"] = pd.to_datetime(s["timestamp"], errors="coerce")
+    s["v"] = pd.to_numeric(s["swap_sout_mb_s"], errors="coerce").fillna(0.0)
+    s = s.dropna(subset=["_ts"]).sort_values("_ts")
+    if s.empty:
+        return saida
+
+    media = s.set_index("_ts")["v"].rolling("5min").mean()
+    ativo = media >= limite_mb_s
+    if not bool(ativo.iloc[-1]):
+        return saida
+
+    abaixo = ativo[~ativo]
+    inicio = abaixo.index[-1] if len(abaixo) else ativo.index[0]
+    minutos = int((ativo.index[-1] - inicio).total_seconds() // 60)
+    return {"ativo": True, "minutos": minutos, "limite_mb_s": limite_mb_s}
+
+
+def _nivel_tendencia(mb_por_hora):
+    if mb_por_hora >= RAM_TENDENCIA_RAPIDA_MB_H:
+        return "subindo_rapido"      # ↑
+    if mb_por_hora >= RAM_TENDENCIA_LENTA_MB_H:
+        return "subindo"             # ↗
+    if mb_por_hora <= -RAM_TENDENCIA_LENTA_MB_H:
+        return "caindo"              # ↘
+    return "estavel"                 # →
+
+
+def calcular_processos_ram(df, janela_horas=24):
+    """
+    Tabela de processos da dashboard de RAM (abas 'Maior uso' e 'Maior crescimento').
+    Identifica cada processo por (PID, nome) e calcula tendência por regressão linear.
+    """
+    vazio = {"maior_uso": [], "maior_crescimento": [], "janela_horas": janela_horas}
+    colunas = {"pid", "name", "_ts", "memory_rss_mb"}
+    if df is None or df.empty or not colunas.issubset(df.columns):
+        return vazio
+
+    sub = df[[c for c in ("pid", "name", "_ts", "memory_rss_mb", "memory_percent", "cpu_percent") if c in df.columns]].copy()
+    for c in ("memory_percent", "cpu_percent"):
+        if c not in sub.columns:
+            sub[c] = 0.0
+    sub["pid"] = pd.to_numeric(sub["pid"], errors="coerce")
+    sub["memory_rss_mb"] = pd.to_numeric(sub["memory_rss_mb"], errors="coerce")
+    sub = sub.dropna(subset=["pid", "_ts", "memory_rss_mb"])
+    sub = sub[sub["memory_rss_mb"] > 0]
+    if sub.empty:
+        return vazio
+
+    sub["pid"] = sub["pid"].astype("int64")
+    sub["name"] = sub["name"].fillna("desconhecido").astype(str)
+    sub = sub[sub["_ts"] >= sub["_ts"].max() - pd.Timedelta(hours=janela_horas)]
+    sub["_min"] = sub["_ts"].dt.floor("1min")
+
+    pm = (
+        sub.sort_values("_ts")
+        .groupby(["pid", "name", "_min"], as_index=False)
+        .agg(rss=("memory_rss_mb", "last"), ram_pct=("memory_percent", "last"), cpu=("cpu_percent", "last"))
+    )
+    pm["x"] = (pm["_min"] - pm["_min"].min()).dt.total_seconds() / 3600.0
+    pm["xy"] = pm["x"] * pm["rss"]
+    pm["xx"] = pm["x"] ** 2
+
+    g = pm.groupby(["pid", "name"], as_index=False).agg(
+        n=("x", "size"), sx=("x", "sum"), sy=("rss", "sum"), sxy=("xy", "sum"), sxx=("xx", "sum"),
+        ts_ini=("_min", "first"), ts_fim=("_min", "last"),
+        rss_fim=("rss", "last"), ram_percent=("ram_pct", "last"), cpu_percent=("cpu", "last"),
+    )
+    # Só processos ainda ativos na última captura
+    g = g[(pm["_min"].max() - g["ts_fim"]).dt.total_seconds() <= 120]
+    if g.empty:
+        return vazio
+
+    den = g["n"] * g["sxx"] - g["sx"] ** 2
+    num = g["n"] * g["sxy"] - g["sx"] * g["sy"]
+    inclinacao = (num / den.where(den > 1e-9)).fillna(0.0)
+    inclinacao = inclinacao.where(g["n"] >= RAM_MIN_PONTOS_TENDENCIA, 0.0)
+    horas = (g["ts_fim"] - g["ts_ini"]).dt.total_seconds() / 3600.0
+
+    g["tendencia_mb_h"] = inclinacao.round(1) + 0.0
+    g["crescimento_mb"] = (inclinacao * horas).round(0) + 0.0
+    g["tendencia_nivel"] = g["tendencia_mb_h"].apply(_nivel_tendencia)
+    g["ram_mb"] = g["rss_fim"].round(1)
+    g["ram_percent"] = g["ram_percent"].round(1)
+    g["cpu_percent"] = g["cpu_percent"].round(1)
+    g["processo"] = g["name"]
+    g["pid"] = g["pid"].astype(str)
+
+    cols = [
+        "pid", "processo", "cpu_percent", "ram_mb", "ram_percent",
+        "tendencia_mb_h", "crescimento_mb", "tendencia_nivel",
+    ]
+
+    def registros(d):
+        return [{k: limpar_valor_json(v) for k, v in r.items()} for r in d[cols].to_dict(orient="records")]
+
+    return {
+        "maior_uso": registros(g.nlargest(5, "ram_mb")),
+        "maior_crescimento": registros(g[g["crescimento_mb"] > 0].nlargest(5, "crescimento_mb")),
+        "janela_horas": janela_horas,
+    }
 
 
 def calcular_previsao_disco(df, janela=60):
@@ -785,11 +974,11 @@ def calcular_previsao_disco(df, janela=60):
 def processar_processos(caminhos_csv):
     """
     Processa os CSVs de processos gerando:
-      - cpu_top5: Top 5 processos por uso de CPU (Dashboards Geral e CPU do Analista)
-      - ram: maior_uso e maior_crescimento (Dashboard de RAM do Analista)
-      - disco_top5: Top 5 processos por I/O de disco em MB/s (Dashboard de Disco do Analista)
+    - cpu_top5: Top 5 processos por uso de CPU (Dashboards Geral e CPU do Analista)
+    - ram: maior_uso e maior_crescimento com regressão linear (Dashboard de RAM do Analista)
+    - disco_top5: Top 5 processos por I/O de disco em MB/s (Dashboard de Disco do Analista)
     """
-    vazio = {"cpu_top5": [], "ram": {"maior_uso": [], "maior_crescimento": []}, "disco_top5": []}
+    vazio = {"cpu_top5": [], "ram": {"maior_uso": [], "maior_crescimento": [], "janela_horas": 24}, "disco_top5": []}
     dfs = []
     for caminho in caminhos_csv:
         if os.path.isfile(caminho) and os.path.getsize(caminho) > 0:
@@ -815,12 +1004,13 @@ def processar_processos(caminhos_csv):
     if df.empty:
         return vazio
 
+    # Bloco RAM usando regressão linear e identificação (pid, name)
+    ram_proc = calcular_processos_ram(df)
+
     ultimo_ts = df["_ts"].max()
     agrupado = df.groupby("pid").agg(
         processo=("name", "last"),
-        ts_ini=("_ts", "first"),
         ts_fim=("_ts", "last"),
-        rss_ini=("memory_rss_mb", "first"),
         rss_fim=("memory_rss_mb", "last"),
         ram_percent=("memory_percent", "last"),
         cpu_percent=("cpu_percent", "last"),
@@ -828,10 +1018,8 @@ def processar_processos(caminhos_csv):
 
     agrupado = agrupado[(ultimo_ts - agrupado["ts_fim"]).dt.total_seconds() <= 60]
     if agrupado.empty:
-        return vazio
+        return {"cpu_top5": [], "ram": ram_proc, "disco_top5": []}
 
-    horas = (agrupado["ts_fim"] - agrupado["ts_ini"]).dt.total_seconds() / 3600.0
-    agrupado["tendencia_mb_h"] = ((agrupado["rss_fim"] - agrupado["rss_ini"]) / horas).where(horas > 0.001, 0.0).round(1)
     agrupado["ram_mb"] = agrupado["rss_fim"].round(1)
     agrupado["ram_percent"] = agrupado["ram_percent"].round(1)
     agrupado["cpu_percent"] = agrupado["cpu_percent"].round(1)
@@ -872,18 +1060,9 @@ def processar_processos(caminhos_csv):
         })
     disco_top5 = sorted(disco_top5, key=lambda p: -p["total_mb_s"])[:5]
 
-    agrupado["processo"] = agrupado["processo"].apply(lambda v: para_texto(v) or "desconhecido")
-
-    cols_ram = ["pid", "processo", "cpu_percent", "ram_mb", "ram_percent", "tendencia_mb_h"]
-    maior_uso = [{k: limpar_valor_json(v) for k, v in r.items()} for r in agrupado.nlargest(5, "ram_mb")[cols_ram].to_dict(orient="records")]
-    maior_cresc = [{k: limpar_valor_json(v) for k, v in r.items()} for r in agrupado.nlargest(5, "tendencia_mb_h")[cols_ram].to_dict(orient="records")]
-
     return {
         "cpu_top5": cpu_top5,
-        "ram": {
-            "maior_uso": maior_uso,
-            "maior_crescimento": maior_cresc,
-        },
+        "ram": ram_proc,
         "disco_top5": disco_top5,
     }
 
@@ -1178,7 +1357,7 @@ def _p95_valido(serie):
 
 
 def agregar_janelas_15m_geral(df):
-    """Agrega CPU, RAM, Disco e Rede em janelas de 15 minutos prontas para os gráficos."""
+    """Agrega CPU, RAM, Swap, Disco e Rede em janelas de 15 minutos prontas para os gráficos."""
     if df.empty or "timestamp" not in df.columns:
         return pd.DataFrame()
 
@@ -1259,7 +1438,6 @@ def montar_janelas_15m_gold_geral(df_15m):
         "swap_uso_percent": "swap_percent",
         "swap_sin_mb_s": "swap_sin_mb_s",
         "swap_sout_mb_s": "swap_sout_mb_s",
-
     }
     if df_15m is None or df_15m.empty:
         return {"labels": [], "timestamps": [], **{k: [] for k in campos_series}, "historico_15m": []}
@@ -1296,6 +1474,20 @@ def _extrair_data_caminho(caminho_ou_chave):
     return None
 
 
+def _chave_dia_anterior(chave_s3):
+    """<empresa>/<id>/2026-12-01/<arquivo> -> <empresa>/<id>/2026-11-30/<arquivo> (ou None)."""
+    data = _extrair_data_caminho(chave_s3)
+    if not data:
+        return None
+    anterior = (datetime.strptime(data, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+    caminho_norm = str(chave_s3).replace("\\", "/")
+    if f"/{data}/" in caminho_norm:
+        return caminho_norm.replace(f"/{data}/", f"/{anterior}/")
+    if caminho_norm.startswith(f"{data}/"):
+        return f"{anterior}/{caminho_norm[len(data) + 1:]}"
+    return None
+
+
 def gravar_silver(pasta_empresa, identificador, df, data_referencia=None):
     if data_referencia:
         diretorio = os.path.join(DIR_SILVER, pasta_empresa, identificador, data_referencia)
@@ -1329,9 +1521,9 @@ def historico(df, campos):
 def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=None, data_referencia=None):
     """
     Gera os 3 artefatos Gold leves e orientados às telas do Analista de Infraestrutura/TI:
-      - atual.json: snapshot instantâneo (~5-15 KB) para cards e KPIs
-      - dashboard.json: atual + janelas 15m (24h) + resumos (~50-150 KB) para os gráficos
-      - historico/<YYYY-MM-DD>.json: histórico detalhado limitado apenas ao dia de referência
+    - atual.json: snapshot instantâneo (~5-15 KB) para cards e KPIs
+    - dashboard.json: atual + janelas 15m (24h) + resumos (~50-150 KB) para os gráficos
+    - historico/<YYYY-MM-DD>.json: histórico detalhado limitado apenas ao dia de referência
     """
     proc_info = processos if isinstance(processos, dict) else {"cpu_top5": [], "ram": {"maior_uso": [], "maior_crescimento": []}, "disco_top5": []}
     proc_cpu = proc_info.get("cpu_top5", [])
@@ -1442,6 +1634,7 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
         "usada_gb": ult("swap_usada_gb"),
         "sin_mb_s": ult("swap_sin_mb_s"),
         "sout_mb_s": ult("swap_sout_mb_s"),
+        "sustentado": calcular_swap_sustentado(df),
     }
     rede_atual = {
         "conexoes": {
@@ -1626,7 +1819,6 @@ def montar_gold(df, processos_ram=None):
 
 # EXECUÇÃO AWS LAMBDA (OPÇÃO A: ORIENTADA APENAS A *_sistema.csv NO BUCKET BRONZE)
 
-
 def _limpar_dir_temporario():
     """Limpa o diretório /tmp usado pelo ETL entre invocações warm do Lambda."""
     if DIR_BASE.startswith("/tmp") and os.path.isdir(DIR_BASE):
@@ -1686,8 +1878,33 @@ def processar_arquivo_bronze_s3(s3, bucket_bronze, chave_s3, mapa_bd, bucket_sil
         print(f"[LAMBDA] Arquivo de sistema '{chave_sistema}' não encontrado no Bronze.")
         return {"chave": chave_s3, "status": "ignorado", "motivo": "sistema_nao_encontrado"}
 
+    df_lido = ler_bronze(destino_sistema)
+    if df_lido.empty:
+        print(f"[LAMBDA] Nenhuma linha válida encontrada em '{chave_sistema}'.")
+        return {"chave": chave_s3, "status": "ignorado", "motivo": "csv_vazio_ou_invalido"}
+
+    # Continuidade na virada da meia-noite: busca também o CSV do dia anterior para manter janela de 24h
+    chave_sistema_ant = _chave_dia_anterior(chave_sistema)
+    if chave_sistema_ant:
+        destino_sistema_ant = os.path.join(DIR_BRONZE, chave_sistema_ant.lstrip("/"))
+        if _baixar_objeto_s3_opcional(s3, bucket_bronze, chave_sistema_ant, destino_sistema_ant):
+            df_ant = ler_bronze(destino_sistema_ant)
+            if not df_ant.empty:
+                df_lido = (
+                    pd.concat([df_ant, df_lido], ignore_index=True)
+                    .sort_values("_ts")
+                    .drop_duplicates(subset=["identifier", "_ts"], keep="last")
+                    .reset_index(drop=True)
+                )
+
     caminhos_processos = []
     if chave_processos:
+        chave_proc_ant = _chave_dia_anterior(chave_processos)
+        if chave_proc_ant:
+            destino_proc_ant = os.path.join(DIR_BRONZE, chave_proc_ant.lstrip("/"))
+            if _baixar_objeto_s3_opcional(s3, bucket_bronze, chave_proc_ant, destino_proc_ant):
+                caminhos_processos.append(destino_proc_ant)
+
         destino_proc = os.path.join(DIR_BRONZE, chave_processos.lstrip("/"))
         if _baixar_objeto_s3_opcional(s3, bucket_bronze, chave_processos, destino_proc):
             caminhos_processos.append(destino_proc)
@@ -1697,11 +1914,6 @@ def processar_arquivo_bronze_s3(s3, bucket_bronze, chave_s3, mapa_bd, bucket_sil
         destino_part = os.path.join(DIR_BRONZE, chave_particoes.lstrip("/"))
         if _baixar_objeto_s3_opcional(s3, bucket_bronze, chave_particoes, destino_part):
             caminhos_particoes.append(destino_part)
-
-    df_lido = ler_bronze(destino_sistema)
-    if df_lido.empty:
-        print(f"[LAMBDA] Nenhuma linha válida encontrada em '{chave_sistema}'.")
-        return {"chave": chave_s3, "status": "ignorado", "motivo": "csv_vazio_ou_invalido"}
 
     os.makedirs(DIR_SILVER, exist_ok=True)
     os.makedirs(DIR_GOLD, exist_ok=True)
@@ -1739,12 +1951,15 @@ def processar_arquivo_bronze_s3(s3, bucket_bronze, chave_s3, mapa_bd, bucket_sil
         pasta_empresa = nome_seguro(empresa["empresa_id"])
         data_ref = data_chave or str(df_tratado["timestamp"].iloc[-1])[:10]
 
-        # 1. Silver -> S3 Silver (<empresa>/<id>/<YYYY-MM-DD>/<id>_sistema.csv)
-        caminho_silver = gravar_silver(pasta_empresa, nome, df_tratado, data_referencia=data_ref)
+        # 1. Silver -> S3 Silver (<empresa>/<id>/<YYYY-MM-DD>/<id>_sistema.csv) apenas do dia de referência
+        df_silver = df_tratado[df_tratado["timestamp"].astype(str).str.startswith(data_ref)]
+        if df_silver.empty:
+            df_silver = df_tratado
+        caminho_silver = gravar_silver(pasta_empresa, nome, df_silver, data_referencia=data_ref)
         chave_s3_silver = f"{pasta_empresa}/{nome}/{data_ref}/{os.path.basename(caminho_silver)}"
         enviar_para_s3(caminho_silver, chave_s3_silver, bucket=bucket_silver, propagar_erro=True)
 
-        # 2. Gold leve estruturado -> S3 Gold (sem escrita concorrente em índice global)
+        # 2. Gold leve estruturado -> S3 Gold (usa df_tratado completo para janela de 24h)
         pacote_gold = montar_gold_estruturado(
             df_tratado,
             processos=proc_dados,
@@ -1766,13 +1981,13 @@ def processar_arquivo_bronze_s3(s3, bucket_bronze, chave_s3, mapa_bd, bucket_sil
             "id_instancia": empresa.get("id_instancia"),
             "empresa_id": empresa["empresa_id"],
             "data_referencia": data_ref,
-            "registros": len(df_tratado),
+            "registros": len(df_silver),
             "silver": f"s3://{bucket_silver}/{chave_s3_silver}",
             "gold_atual": f"s3://{bucket_gold}/{chave_gold_atual}",
             "gold_dashboard": f"s3://{bucket_gold}/{chave_gold_dashboard}",
             "gold_historico": f"s3://{bucket_gold}/{chave_gold_historico}",
         })
-        print(f"  [LAMBDA OK] {identificador} ({empresa['empresa_nome']} | {data_ref}): {len(df_tratado)} registros processados.")
+        print(f"  [LAMBDA OK] {identificador} ({empresa['empresa_nome']} | {data_ref}): {len(df_silver)} registros processados.")
 
     return {
         "chave": chave_s3,
@@ -1867,6 +2082,7 @@ def main():
             raise ValueError("Configure buckets distintos para Bronze, Silver e Gold.")
         if (AWS_BAIXAR and not AWS_BUCKET_BRONZE) or (AWS_UPLOAD and not (AWS_BUCKET_SILVER and AWS_BUCKET_GOLD)):
             raise ValueError("Bucket ausente para a operação S3 habilitada.")
+
     # 1. Download do S3 se ativado
     baixar_bronze_s3()
 
@@ -1928,7 +2144,15 @@ def main():
     empresas_unicas = set()
 
     for (identificador, data_ref), bloco in sorted(dfs_por_maquina_dia.items()):
-        df_bronze = pd.concat(bloco["dfs"], ignore_index=True)
+        try:
+            dia_ant = (datetime.strptime(data_ref, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+        except ValueError:
+            dia_ant = None
+
+        bloco_ant = dfs_por_maquina_dia.get((identificador, dia_ant)) if dia_ant else None
+        dfs_combinados = (bloco_ant["dfs"] if bloco_ant else []) + bloco["dfs"]
+
+        df_bronze = pd.concat(dfs_combinados, ignore_index=True)
         df_bronze = df_bronze.sort_values("_ts").drop_duplicates(subset=["identifier", "_ts"], keep="last").reset_index(drop=True)
 
         empresa = resolver_metadados_empresa(
@@ -1945,13 +2169,18 @@ def main():
         nome = nome_seguro(identificador)
         pasta_empresa = nome_seguro(empresa["empresa_id"])
 
-        # Silver
-        caminho_silver = gravar_silver(pasta_empresa, nome, df_tratado, data_referencia=data_ref)
+        # Silver (apenas registros do dia de referência)
+        df_silver = df_tratado[df_tratado["timestamp"].astype(str).str.startswith(data_ref)]
+        if df_silver.empty:
+            df_silver = df_tratado
+        caminho_silver = gravar_silver(pasta_empresa, nome, df_silver, data_referencia=data_ref)
         chave_s3_silver = f"{pasta_empresa}/{nome}/{data_ref}/{os.path.basename(caminho_silver)}"
         enviar_para_s3(caminho_silver, chave_s3_silver, bucket=AWS_BUCKET_SILVER)
 
-        # Auxiliares (processos e partições do dia ou legado sem data)
-        caminhos_proc = arquivos_processos.get((identificador, data_ref)) or arquivos_processos.get((identificador, None), [])
+        # Auxiliares (processos com continuidade do dia anterior e partições do dia)
+        proc_ant = arquivos_processos.get((identificador, dia_ant), []) if dia_ant else []
+        proc_atual = arquivos_processos.get((identificador, data_ref)) or arquivos_processos.get((identificador, None), [])
+        caminhos_proc = proc_ant + proc_atual
         caminhos_part = arquivos_particoes.get((identificador, data_ref)) or arquivos_particoes.get((identificador, None), [])
         proc_dados = processar_processos(caminhos_proc)
         part_dados = processar_particoes(caminhos_part)
@@ -1984,7 +2213,7 @@ def main():
 
         maquinas_unicas.add((pasta_empresa, nome))
         empresas_unicas.add(pasta_empresa)
-        print(f"  OK {identificador} ({empresa['empresa_nome']} | {data_ref}): {len(df_tratado)} registros -> {caminho_silver} | {dir_gold_maq}")
+        print(f"  OK {identificador} ({empresa['empresa_nome']} | {data_ref}): {len(df_silver)} registros -> {caminho_silver} | {dir_gold_maq}")
 
     print(f"Concluído: {len(maquinas_unicas)} máquina(s) de {len(empresas_unicas)} empresa(s) processada(s).")
 
