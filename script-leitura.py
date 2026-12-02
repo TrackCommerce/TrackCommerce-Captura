@@ -872,12 +872,17 @@ def processar_processos(caminhos_csv):
         })
     disco_top5 = sorted(disco_top5, key=lambda p: -p["total_mb_s"])[:5]
 
+    agrupado["processo"] = agrupado["processo"].apply(lambda v: para_texto(v) or "desconhecido")
+
     cols_ram = ["pid", "processo", "cpu_percent", "ram_mb", "ram_percent", "tendencia_mb_h"]
+    maior_uso = [{k: limpar_valor_json(v) for k, v in r.items()} for r in agrupado.nlargest(5, "ram_mb")[cols_ram].to_dict(orient="records")]
+    maior_cresc = [{k: limpar_valor_json(v) for k, v in r.items()} for r in agrupado.nlargest(5, "tendencia_mb_h")[cols_ram].to_dict(orient="records")]
+
     return {
         "cpu_top5": cpu_top5,
         "ram": {
-            "maior_uso": agrupado.nlargest(5, "ram_mb")[cols_ram].to_dict(orient="records"),
-            "maior_crescimento": agrupado.nlargest(5, "tendencia_mb_h")[cols_ram].to_dict(orient="records"),
+            "maior_uso": maior_uso,
+            "maior_crescimento": maior_cresc,
         },
         "disco_top5": disco_top5,
     }
@@ -1188,6 +1193,7 @@ def agregar_janelas_15m_geral(df):
     colunas_media = [
         "cpu_percent", "load_1m", "load_5m", "load_15m",
         "ram_percent", "ram_usada_gb", "ram_disponivel_gb", "ram_buff_cache_usado_gb",
+        "swap_percent", "swap_sin_mb_s", "swap_sout_mb_s",
         "disco_percent", "disco_leitura_mb_s", "disco_escrita_mb_s",
         "disco_iops_leitura", "disco_iops_escrita", "disco_latencia_ms",
         "rede_download_mb_m", "rede_upload_mb_m",
@@ -1250,6 +1256,10 @@ def montar_janelas_15m_gold_geral(df_15m):
         "rede_upload_mb_m": "rede_upload_mb_m",
         "rede_pacotes_download_mil_m": "rede_download_mil_pacotes_m",
         "rede_pacotes_upload_mil_m": "rede_upload_mil_pacotes_m",
+        "swap_uso_percent": "swap_percent",
+        "swap_sin_mb_s": "swap_sin_mb_s",
+        "swap_sout_mb_s": "swap_sout_mb_s",
+
     }
     if df_15m is None or df_15m.empty:
         return {"labels": [], "timestamps": [], **{k: [] for k in campos_series}, "historico_15m": []}
