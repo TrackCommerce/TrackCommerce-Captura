@@ -587,6 +587,7 @@ def transformar_dataframe(df_bronze, empresa):
         "cpu_iowait_pct": ((deltas_modos["cpu_iowait"] / total_modos) * 100).round(2),
         "qtd_processos": col_pos(df, "process_count"),
         "qtd_threads": col_pos(df, "thread_count"),
+        "cpu_fila": col_pos(df, "cpu_run_queue"),
 
         # RAM
         "ram_percent": col_pct(df, "ram_percent").round(2),
@@ -971,10 +972,10 @@ def calcular_previsao_disco(df, janela=60):
     return {"crescimento_gb_dia": round(taxa_dia, 2), "dias_ate_critico": dias, "status": status}
 
 
-def processar_processos(caminhos_csv):
+def processar_processos(caminhos_csv, nucleos_logicos=None):
     """
     Processa os CSVs de processos gerando:
-    - cpu_top5: Top 5 processos por uso de CPU (Dashboards Geral e CPU do Analista)
+    - cpu_top5: Top 5 processos por uso de CPU normalizado pela capacidade total (0-100%)
     - ram: maior_uso e maior_crescimento com regressão linear (Dashboard de RAM do Analista)
     - disco_top5: Top 5 processos por I/O de disco em MB/s (Dashboard de Disco do Analista)
     """
@@ -997,6 +998,8 @@ def processar_processos(caminhos_csv):
     df["memory_rss_mb"] = pd.to_numeric(df.get("memory_rss_mb"), errors="coerce").fillna(0.0)
     df["memory_percent"] = pd.to_numeric(df.get("memory_percent"), errors="coerce").fillna(0.0)
     df["cpu_percent"] = pd.to_numeric(df.get("cpu_percent"), errors="coerce").fillna(0.0)
+    if nucleos_logicos is not None and pd.notna(nucleos_logicos) and float(nucleos_logicos) > 1:
+        df["cpu_percent"] = (df["cpu_percent"] / float(nucleos_logicos)).clip(lower=0.0, upper=100.0)
     df["read_bytes"] = pd.to_numeric(df.get("read_bytes"), errors="coerce")
     df["write_bytes"] = pd.to_numeric(df.get("write_bytes"), errors="coerce")
     df = df.dropna(subset=["pid", "_ts"]).sort_values("_ts")
@@ -1008,13 +1011,19 @@ def processar_processos(caminhos_csv):
     ram_proc = calcular_processos_ram(df)
 
     ultimo_ts = df["_ts"].max()
-    agrupado = df.groupby("pid").agg(
-        processo=("name", "last"),
-        ts_fim=("_ts", "last"),
-        rss_fim=("memory_rss_mb", "last"),
-        ram_percent=("memory_percent", "last"),
-        cpu_percent=("cpu_percent", "last"),
-    ).reset_index()
+    agg_campos = {
+        "processo": ("name", "last"),
+        "ts_fim": ("_ts", "last"),
+        "rss_fim": ("memory_rss_mb", "last"),
+        "ram_percent": ("memory_percent", "last"),
+        "cpu_percent": ("cpu_percent", "last"),
+    }
+    if "username" in df.columns:
+        agg_campos["usuario"] = ("username", "last")
+    if "create_time" in df.columns:
+        agg_campos["inicio"] = ("create_time", "last")
+
+    agrupado = df.groupby("pid").agg(**agg_campos).reset_index()
 
     agrupado = agrupado[(ultimo_ts - agrupado["ts_fim"]).dt.total_seconds() <= 60]
     if agrupado.empty:
@@ -1027,16 +1036,37 @@ def processar_processos(caminhos_csv):
 
     # Top 5 CPU (usado nas dashboards Geral e CPU)
     top_cpu_df = agrupado.sort_values(by=["cpu_percent", "ram_percent"], ascending=[False, False]).head(5)
-    cpu_top5 = [
-        {
+    alvo_10m = ultimo_ts - pd.Timedelta(minutes=10)
+    df_janela_10m = df[(df["_ts"] >= alvo_10m - pd.Timedelta(minutes=3)) & (df["_ts"] <= alvo_10m + pd.Timedelta(minutes=3))]
+    base_10m_por_pid = (
+        df_janela_10m.assign(_dist=(df_janela_10m["_ts"] - alvo_10m).abs())
+        .sort_values("_dist")
+        .groupby("pid")["cpu_percent"]
+        .first()
+        .to_dict()
+        if not df_janela_10m.empty else {}
+    )
+    base_10m_por_pid = {str(k): v for k, v in base_10m_por_pid.items()}
+
+    cpu_top5 = []
+    for r in top_cpu_df.to_dict(orient="records"):
+        cpu_atual_proc = limpar_valor_json(r["cpu_percent"])
+        cpu_ant = base_10m_por_pid.get(r["pid"])
+        delta_10m = (
+            round(float(cpu_atual_proc) - float(cpu_ant), 1)
+            if cpu_atual_proc is not None and cpu_ant is not None and pd.notna(cpu_ant)
+            else None
+        )
+        cpu_top5.append({
             "pid": r["pid"],
             "nome": para_texto(r["processo"]) or "desconhecido",
-            "cpu_percent": limpar_valor_json(r["cpu_percent"]),
+            "usuario": para_texto(r.get("usuario")),
+            "inicio": para_texto(r.get("inicio")),
+            "cpu_percent": cpu_atual_proc,
+            "delta_10m_pp": delta_10m,
             "memory_percent": limpar_valor_json(r["ram_percent"]),
             "ram_mb": limpar_valor_json(r["ram_mb"]),
-        }
-        for r in top_cpu_df.to_dict(orient="records")
-    ]
+        })
 
     ativos = set(agrupado["pid"])
     disco_top5 = []
@@ -1370,7 +1400,7 @@ def agregar_janelas_15m_geral(df):
     sub["_janela"] = sub["_ts"].dt.floor("15min")
 
     colunas_media = [
-        "cpu_percent", "load_1m", "load_5m", "load_15m",
+        "cpu_percent", "load_1m", "load_5m", "load_15m", "cpu_fila",
         "ram_percent", "ram_usada_gb", "ram_disponivel_gb", "ram_buff_cache_usado_gb",
         "swap_percent", "swap_sin_mb_s", "swap_sout_mb_s",
         "disco_percent", "disco_leitura_mb_s", "disco_escrita_mb_s",
@@ -1416,6 +1446,7 @@ def montar_janelas_15m_gold_geral(df_15m):
         "cpu_load_1m": "load_1m",
         "cpu_load_5m": "load_5m",
         "cpu_load_15m": "load_15m",
+        "cpu_fila": "cpu_fila",
         "ram_uso_percent": "ram_percent",
         "ram_usada_gb": "ram_usada_gb",
         "ram_disponivel_gb": "ram_disponivel_gb",
@@ -1582,6 +1613,7 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
         "nucleos_logicos": ult("cpu_nucleos_logicos"),
         "qtd_processos": ult("qtd_processos"),
         "qtd_threads": ult("qtd_threads"),
+        "fila_threads": ult("cpu_fila"),
         "modos_percent": {
             "user": ult("cpu_user_pct"), "sys": ult("cpu_sys_pct"),
             "nice": ult("cpu_nice_pct"), "idle": ult("cpu_idle_pct"),
@@ -1920,7 +1952,6 @@ def processar_arquivo_bronze_s3(s3, bucket_bronze, chave_s3, mapa_bd, bucket_sil
 
     prefixo_empresa = chave_sistema.split("/", 1)[0] if "/" in chave_sistema else None
     data_chave = _extrair_data_caminho(chave_sistema)
-    proc_dados = processar_processos(caminhos_processos)
     part_dados = processar_particoes(caminhos_particoes)
     maquinas_processadas = []
 
@@ -1946,6 +1977,11 @@ def processar_arquivo_bronze_s3(s3, bucket_bronze, chave_s3, mapa_bd, bucket_sil
         df_tratado = transformar_dataframe(df_bronze, empresa)
         if df_tratado.empty:
             continue
+
+        proc_dados = processar_processos(
+            caminhos_processos,
+            nucleos_logicos=ultimo_valido(df_tratado, "cpu_nucleos_logicos"),
+        )
 
         nome = nome_seguro(identificador)
         pasta_empresa = nome_seguro(empresa["empresa_id"])
@@ -2182,7 +2218,10 @@ def main():
         proc_atual = arquivos_processos.get((identificador, data_ref)) or arquivos_processos.get((identificador, None), [])
         caminhos_proc = proc_ant + proc_atual
         caminhos_part = arquivos_particoes.get((identificador, data_ref)) or arquivos_particoes.get((identificador, None), [])
-        proc_dados = processar_processos(caminhos_proc)
+        proc_dados = processar_processos(
+            caminhos_proc,
+            nucleos_logicos=ultimo_valido(df_tratado, "cpu_nucleos_logicos"),
+        )
         part_dados = processar_particoes(caminhos_part)
 
         # Gold leve estruturado
