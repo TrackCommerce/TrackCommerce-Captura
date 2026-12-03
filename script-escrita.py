@@ -436,18 +436,22 @@ def obter_cliente_s3():
         print("[AVISO] AWS_ENVIAR=True, mas boto3 não está instalado. Envio ao S3 desativado.")
         _s3_desativado = True
         return None
-    if not (AWS_BUCKET_BRONZE and AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY):
-        print("[AVISO] Bucket ou credenciais AWS ausentes no arquivo .env. Envio ao S3 desativado.")
+    if not AWS_BUCKET_BRONZE:
+        print("[AVISO] AWS_BUCKET_BRONZE ausente. Envio ao S3 desativado.")
         _s3_desativado = True
         return None
     try:
-        _cliente_s3 = boto3.client(
-            "s3",
-            aws_access_key_id=AWS_ACCESS_KEY_ID,
-            aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
-            aws_session_token=AWS_SESSION_TOKEN or None,
-            region_name=AWS_REGION,
-        )
+        if AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY:
+            _cliente_s3 = boto3.client(
+                "s3",
+                aws_access_key_id=AWS_ACCESS_KEY_ID,
+                aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
+                aws_session_token=AWS_SESSION_TOKEN or None,
+                region_name=AWS_REGION,
+            )
+        else:
+            # Usa automaticamente a IAM Role da EC2 (LabRole) ou ~/.aws/credentials
+            _cliente_s3 = boto3.client("s3", region_name=AWS_REGION)
     except Exception as erro:
         print(f"[AVISO] Não foi possível criar o cliente S3: {erro}")
         _s3_desativado = True
