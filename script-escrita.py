@@ -305,15 +305,15 @@ print(f"Identificador da Máquina: {mach_uuid} (canônico: {identificador_canoni
 
 #Para testar localmente:
 #registro_agente = {
-#   "id_empresa": 1,
+#  "id_empresa": 1,
 #    "empresa": "Teste Local"
 #}
 
 
 #Para testar não localmente:
-registro_agente = ativar_agente(str(mach_uuid))
-if registro_agente is None:
-    sys.exit(1)
+#registro_agente = ativar_agente(str(mach_uuid))
+#if registro_agente is None:
+#    sys.exit(1)
 
 
 # cabeçalhos do csv
@@ -518,7 +518,7 @@ def coletar_processos(timestamp):
             ram = info.get("memory_percent")
 
             linhas.append([
-                mach_uuid, timestamp, info.get("pid"), proc.ppid(), info.get("name"),
+                mach_uuid, timestamp, info.get("pid"), info.get("ppid"), info.get("name"),                
                 info.get("username"), info.get("status"),
                 round(cpu, 2) if cpu is not None else None,
                 round(ram, 2) if ram is not None else None,
