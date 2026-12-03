@@ -1048,6 +1048,24 @@ def processar_processos(caminhos_csv, nucleos_logicos=None):
     )
     base_10m_por_pid = {str(k): v for k, v in base_10m_por_pid.items()}
 
+    top_pids = set(top_cpu_df["pid"].tolist())
+    df_top_hist = df[
+        df["pid"].astype(str).isin(top_pids)
+        & (df["_ts"] >= ultimo_ts - pd.Timedelta(minutes=60))
+    ].copy()
+    historico_por_pid = {}
+    if not df_top_hist.empty:
+        df_top_hist["_pid_str"] = df_top_hist["pid"].astype(str)
+        for pid_str, grp in df_top_hist.groupby("_pid_str"):
+            grp_ord = grp.sort_values("_ts").tail(120)
+            historico_por_pid[pid_str] = [
+                {
+                    "timestamp": row["_ts"].strftime(FORMATO_TIMESTAMP),
+                    "cpu_percent": limpar_valor_json(round(float(row["cpu_percent"]), 1)),
+                }
+                for _, row in grp_ord.iterrows()
+            ]
+
     cpu_top5 = []
     for r in top_cpu_df.to_dict(orient="records"):
         cpu_atual_proc = limpar_valor_json(r["cpu_percent"])
@@ -1066,6 +1084,7 @@ def processar_processos(caminhos_csv, nucleos_logicos=None):
             "delta_10m_pp": delta_10m,
             "memory_percent": limpar_valor_json(r["ram_percent"]),
             "ram_mb": limpar_valor_json(r["ram_mb"]),
+            "historico": historico_por_pid.get(r["pid"], []),
         })
 
     ativos = set(agrupado["pid"])
@@ -1802,7 +1821,7 @@ def montar_gold_estruturado(df, processos=None, particoes=None, id_instancia=Non
             "historico": historico(df_dia, [
                 "cpu_percent", "cpu_por_nucleo", "load_1m", "load_5m", "load_15m",
                 "cpu_user_pct", "cpu_sys_pct", "cpu_nice_pct", "cpu_idle_pct",
-                "cpu_iowait_pct", "qtd_processos",
+                "cpu_iowait_pct", "qtd_processos", "cpu_fila",
             ]),
         },
         "ram": {
