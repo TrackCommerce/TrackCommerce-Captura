@@ -85,7 +85,7 @@ SIMULAR_HISTORICO = os.getenv("SIMULAR_HISTORICO", "True").lower() in ("true", "
 SIMULACAO_MESES = int(os.getenv("SIMULACAO_MESES", "24"))
 SIMULACAO_PAUSA_MES_S = int(os.getenv("SIMULACAO_PAUSA_MES_S", "20"))
 
-INTERVALO_COLETA = 1       # segundos de espera entre ciclos
+INTERVALO_COLETA = max(1, int(os.getenv("INTERVALO_COLETA", "30")))  # segundos de espera entre ciclos (padrão 30s)
 INTERVALO_CPU = 1          # segundos de medição do uso de CPU (bloqueante)
 TOP_PROCESSOS = 50         # quantos processos gravar por ciclo (0 = todos)
 TOP_PROCESSOS_IO = 10      # vagas extras para processos com maior I/O de disco
@@ -102,7 +102,7 @@ AWS_REGION = os.getenv("AWS_REGION") or _regiao_detectada or "us-east-1"
 AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID", "")
 AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY", "")
 AWS_SESSION_TOKEN = os.getenv("AWS_SESSION_TOKEN", "")
-INTERVALO_UPLOAD_S = int(os.getenv("INTERVALO_UPLOAD_S", "300"))
+INTERVALO_UPLOAD_S = max(30, int(os.getenv("INTERVALO_UPLOAD_S", "180")))
 AWS_BUCKET_BRONZE = os.getenv("AWS_BUCKET_BRONZE", "").strip()
 DECLARED_MONTHLY_COST = None
 _decl = os.getenv("DECLARED_MONTHLY_COST", "").strip()
@@ -116,6 +116,8 @@ if _decl:
 GLOBALPING_TARGET = os.getenv("GLOBALPING_TARGET", "").strip()
 GLOBALPING_REGIAO = os.getenv("GLOBALPING_REGIAO", "BR").strip()
 INTERVALO_GLOBALPING_S = int(os.getenv("INTERVALO_GLOBALPING_S", "900"))
+GLOBALPING_PACKETS = max(1, min(16, int(os.getenv("GLOBALPING_PACKETS", "4"))))
+GLOBALPING_RETRY_S = max(15, int(os.getenv("GLOBALPING_RETRY_S", "60")))
 
 
 
@@ -305,7 +307,7 @@ print(f"Identificador da Máquina: {mach_uuid} (canônico: {identificador_canoni
 
 #Para testar localmente:
 #registro_agente = {
-#   "id_empresa": 1,
+#  "id_empresa": 1,
 #    "empresa": "Teste Local"
 #}
 
@@ -434,18 +436,22 @@ def obter_cliente_s3():
         print("[AVISO] AWS_ENVIAR=True, mas boto3 não está instalado. Envio ao S3 desativado.")
         _s3_desativado = True
         return None
-    if not (AWS_BUCKET_BRONZE and AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY):
-        print("[AVISO] Bucket ou credenciais AWS ausentes no arquivo .env. Envio ao S3 desativado.")
+    if not AWS_BUCKET_BRONZE:
+        print("[AVISO] AWS_BUCKET_BRONZE ausente. Envio ao S3 desativado.")
         _s3_desativado = True
         return None
     try:
-        _cliente_s3 = boto3.client(
-            "s3",
-            aws_access_key_id=AWS_ACCESS_KEY_ID,
-            aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
-            aws_session_token=AWS_SESSION_TOKEN or None,
-            region_name=AWS_REGION,
-        )
+        if AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY:
+            _cliente_s3 = boto3.client(
+                "s3",
+                aws_access_key_id=AWS_ACCESS_KEY_ID,
+                aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
+                aws_session_token=AWS_SESSION_TOKEN or None,
+                region_name=AWS_REGION,
+            )
+        else:
+            # Usa automaticamente a IAM Role da EC2 (LabRole) ou ~/.aws/credentials
+            _cliente_s3 = boto3.client("s3", region_name=AWS_REGION)
     except Exception as erro:
         print(f"[AVISO] Não foi possível criar o cliente S3: {erro}")
         _s3_desativado = True
@@ -575,7 +581,7 @@ def coletar_processos(timestamp):
             )
 
             linhas.append([
-                mach_uuid, timestamp, info.get("pid"), proc.ppid(), info.get("name"),
+                mach_uuid, timestamp, info.get("pid"), info.get("ppid"), info.get("name"),                
                 info.get("username"), info.get("status"),
                 round(cpu, 2) if cpu is not None else None,
                 round(ram, 2) if ram is not None else None,
@@ -644,7 +650,8 @@ def contar_conexoes_resumo():
 
 ultima_amostra_rede = None
 
-_ultimo_globalping_ts = None
+_ultimo_globalping_sucesso_ts = None
+_ultima_tentativa_globalping_ts = None
 _ultimo_globalping_dado = None
 
 
@@ -656,7 +663,7 @@ def consultar_globalping_unico(target_host, regiao="BR"):
         payload = json.dumps({
             "type": "ping",
             "target": target_host,
-            "measurementOptions": {"packets": 16},
+            "measurementOptions": {"packets": GLOBALPING_PACKETS},
             "locations": [{"country": regiao, "limit": 1}],
         }).encode("utf-8")
         req_create = urllib.request.Request(
@@ -669,10 +676,12 @@ def consultar_globalping_unico(target_host, regiao="BR"):
             criado = json.loads(resp.read().decode("utf-8"))
         measurement_id = criado.get("id")
         if not measurement_id:
+            print(f"[AVISO Globalping] API não retornou ID da medição para {target_host}.")
             return None
 
-        for _ in range(8):
-            time.sleep(0.6)
+        status_final = "in-progress"
+        for _ in range(25):
+            time.sleep(0.8)
             req_poll = urllib.request.Request(
                 f"https://api.globalping.io/v1/measurements/{measurement_id}",
                 headers={"User-Agent": "TrackCommerce-Captura/1.0"},
@@ -680,13 +689,18 @@ def consultar_globalping_unico(target_host, regiao="BR"):
             )
             with urllib.request.urlopen(req_poll, timeout=10) as resp_poll:
                 medicao = json.loads(resp_poll.read().decode("utf-8"))
-            if medicao.get("status") == "finished" and medicao.get("results"):
+            status_final = medicao.get("status")
+            if status_final == "finished" and medicao.get("results"):
                 stats_list = [r.get("result", {}).get("stats") for r in medicao["results"] if r.get("result", {}).get("stats")]
                 if not stats_list:
+                    print(f"[AVISO Globalping] Medição {measurement_id} ({target_host}) finalizou sem estatísticas.")
                     return None
-                latencia = round(sum(float(s.get("avg") or 0) for s in stats_list) / len(stats_list), 2)
+                latencias_validas = [float(s["avg"]) for s in stats_list if s.get("avg") is not None]
+                latencia = round(sum(latencias_validas) / len(latencias_validas), 2) if latencias_validas else None
                 perda_pct = round(sum(float(s.get("loss") or 0) for s in stats_list) / len(stats_list), 2)
                 perda_pacotes = int(sum(int(s.get("drop") or 0) for s in stats_list))
+                latencia_txt = f"{latencia}ms" if latencia is not None else "N/A"
+                print(f"[Globalping] {target_host} ({regiao}): latência={latencia_txt}, perda={perda_pacotes} pcts ({perda_pct}%)")
                 return {
                     "regiao": regiao,
                     "target": target_host,
@@ -694,23 +708,32 @@ def consultar_globalping_unico(target_host, regiao="BR"):
                     "perda_pct": perda_pct,
                     "perda_pacotes": perda_pacotes,
                 }
+        print(f"[AVISO Globalping] Medição {measurement_id} para {target_host} não finalizou a tempo (status={status_final}).")
     except Exception as erro:
         print(f"[AVISO Globalping] Falha ao consultar rota externa ({target_host}): {erro}")
     return None
 
 
 def obter_globalping_15m(target_host, regiao="BR"):
-    """Garante no máximo 1 requisição ao Globalping por janela de 15 minutos."""
-    global _ultimo_globalping_ts, _ultimo_globalping_dado
+    """Garante no máximo 1 consulta bem-sucedida ao Globalping por janela de 15 minutos, com retry curto em falha."""
+    global _ultimo_globalping_sucesso_ts, _ultima_tentativa_globalping_ts, _ultimo_globalping_dado
     if not target_host:
         return None
     agora = time.monotonic()
-    if _ultimo_globalping_ts is None or (agora - _ultimo_globalping_ts) >= INTERVALO_GLOBALPING_S:
+    precisa_atualizar = (
+        _ultimo_globalping_sucesso_ts is None
+        or (agora - _ultimo_globalping_sucesso_ts) >= INTERVALO_GLOBALPING_S
+    )
+    pode_tentar = (
+        _ultima_tentativa_globalping_ts is None
+        or (agora - _ultima_tentativa_globalping_ts) >= GLOBALPING_RETRY_S
+    )
+    if precisa_atualizar and pode_tentar:
+        _ultima_tentativa_globalping_ts = agora
         resultado = consultar_globalping_unico(target_host, regiao)
-        _ultimo_globalping_ts = agora
         if resultado is not None:
+            _ultimo_globalping_sucesso_ts = agora
             _ultimo_globalping_dado = resultado
-        return resultado
     return _ultimo_globalping_dado
 
 
@@ -1296,7 +1319,7 @@ Diretório bronze:
 {DIR_BRONZE}
 
 Intervalo: {INTERVALO_COLETA}s (+ {INTERVALO_CPU}s medição CPU)
-Envio ao S3: {"ATIVADO" if AWS_ENVIAR else "desativado"}
+Envio ao S3: {"ATIVADO (a cada " + str(INTERVALO_UPLOAD_S) + "s)" if AWS_ENVIAR else "desativado"}
 
 {'=' * 100}
 ''')
