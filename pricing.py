@@ -26,6 +26,11 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
+
+try:
     from dotenv import load_dotenv
 except ImportError:
     load_dotenv = None
@@ -96,6 +101,18 @@ except Exception:
     mysql_connector = None
 
 _cliente_s3_cache = None
+_cliente_pricing_cache = None
+
+
+def agora_brasilia() -> datetime:
+    """Retorna data/hora atual sempre no fuso horário de Brasília (America/Sao_Paulo, UTC-3)."""
+    if ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo("America/Sao_Paulo")).replace(tzinfo=None)
+        except Exception:
+            pass
+    fuso_brt = timezone(timedelta(hours=-3))
+    return datetime.now(timezone.utc).astimezone(fuso_brt).replace(tzinfo=None)
 
 
 def obter_cliente_s3():
@@ -117,6 +134,27 @@ def obter_cliente_s3():
     else:
         _cliente_s3_cache = boto3.client("s3", region_name=AWS_REGION)
     return _cliente_s3_cache
+
+
+def obter_cliente_pricing():
+    """Cria/reaproveita cliente AWS Price List API (us-east-1) com credenciais explícitas ou IAM Role."""
+    global _cliente_pricing_cache
+    if not boto3:
+        return None
+    if _cliente_pricing_cache is not None:
+        return _cliente_pricing_cache
+
+    if AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY:
+        _cliente_pricing_cache = boto3.client(
+            "pricing",
+            aws_access_key_id=AWS_ACCESS_KEY_ID,
+            aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
+            aws_session_token=AWS_SESSION_TOKEN or None,
+            region_name="us-east-1",
+        )
+    else:
+        _cliente_pricing_cache = boto3.client("pricing", region_name="us-east-1")
+    return _cliente_pricing_cache
 
 
 def load_cache(use_disk: bool = True) -> dict:
@@ -188,7 +226,9 @@ def pricing_lookup(
     basis = "parametric_estimate"
     if boto3 and instance_type and region_code:
         try:
-            client = boto3.client("pricing", region_name="us-east-1")
+            client = obter_cliente_pricing()
+            if client is None:
+                raise RuntimeError("Cliente pricing indisponível.")
             location_candidates = [
                 REGION_TO_LOCATION.get(region_code, ""),
                 region_code,
@@ -205,6 +245,10 @@ def pricing_lookup(
                         {"Type": "TERM_MATCH", "Field": "tenancy", "Value": tenancy_val},
                         {"Type": "TERM_MATCH", "Field": "preInstalledSw", "Value": sw_val},
                         {"Type": "TERM_MATCH", "Field": "capacitystatus", "Value": "Used"},
+                    ],
+                    filtros_base + [
+                        {"Type": "TERM_MATCH", "Field": "tenancy", "Value": tenancy_val},
+                        {"Type": "TERM_MATCH", "Field": "preInstalledSw", "Value": sw_val},
                     ],
                     filtros_base,
                 ]
@@ -498,7 +542,7 @@ def calcular_tempo_downtime_alertas(
             "fonte_downtime": "sem_alertas_json",
         }
 
-    ref_agora = agora or datetime.now()
+    ref_agora = agora or agora_brasilia()
     janela_inicio = datetime.combine(report_date, time.min)
     janela_fim = datetime.combine(report_date + timedelta(days=1), time.min)
 
@@ -1036,7 +1080,7 @@ def _executar_s3_em_memoria(
         print(f"[INFO] Nenhum histórico Gold encontrado em s3://{AWS_BUCKET_GOLD} para {report_date.isoformat()}.")
         return []
 
-    ref_agora = agora or datetime.now()
+    ref_agora = agora or agora_brasilia()
     cache_alertas: dict[str, dict | None] = {}
     por_empresa: dict[str, dict] = {}
     processados_norm: set[tuple[str, str]] = set()
@@ -1058,7 +1102,7 @@ def _executar_s3_em_memoria(
 
             infra_hist = hist_json.get("infra") or {}
             atual_json = None
-            if not infra_hist:
+            if not infra_hist or not infra_hist.get("ec2_instance_type") or not infra_hist.get("ec2_region"):
                 atual_json = s3_get_json(AWS_BUCKET_GOLD, ent["key_atual"])
 
             alertas_json = _carregar_alertas_empresa_s3(AWS_BUCKET_GOLD, emp_id_json, cache_alertas)
@@ -1145,7 +1189,7 @@ def _executar_local(
     com fallback para DIR_SILVER (<empresa>/**/<identificador>_sistema.csv) e grava em
     DIR_GOLD_COSTS (igual a DIR_GOLD).
     """
-    ref_agora = agora or datetime.now()
+    ref_agora = agora or agora_brasilia()
     cache_alertas: dict[str, dict | None] = {}
     por_empresa: dict[str, dict] = {}
     processados_norm: set[tuple[str, str]] = set()
@@ -1299,21 +1343,99 @@ def _resolver_report_date(report_date: date | None = None) -> date:
     env_data = os.getenv("REPORT_DATE", "").strip()
     if env_data:
         return date.fromisoformat(env_data)
-    return date.today() - timedelta(days=1)
+    return agora_brasilia().date() - timedelta(days=1)
 
 
-def main(report_date: date | None = None, force_local: bool = False):
-    report_date = _resolver_report_date(report_date)
+def _listar_datas_disponiveis_s3(bucket: str, data_limite: date) -> list[date]:
+    """Lista todas as datas YYYY-MM-DD existentes em <empresa>/<id>/historico/<YYYY-MM-DD>.json no S3."""
+    s3 = obter_cliente_s3()
+    if s3 is None:
+        return []
+    datas = set()
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket):
+        for obj in page.get("Contents", []):
+            key = (obj.get("Key") or "").strip("/")
+            partes = key.split("/")
+            if len(partes) != 4 or partes[2] != "historico" or not partes[3].endswith(".json"):
+                continue
+            if not _empresa_valida(partes[0]):
+                continue
+            data_str = partes[3][:-5]
+            try:
+                d = date.fromisoformat(data_str)
+            except ValueError:
+                continue
+            if d <= data_limite:
+                datas.add(d)
+    return sorted(datas)
+
+
+def _listar_datas_disponiveis_local(data_limite: date) -> list[date]:
+    """Lista todas as datas YYYY-MM-DD disponíveis em DIR_GOLD (ou DIR_SILVER) localmente."""
+    datas = set()
+    if DIR_GOLD.exists():
+        for pasta in DIR_GOLD.iterdir():
+            if not pasta.is_dir() or not _empresa_valida(pasta.name):
+                continue
+            for maq_dir in pasta.iterdir():
+                hist_dir = maq_dir / "historico"
+                if not hist_dir.is_dir():
+                    continue
+                for arq in hist_dir.glob("*.json"):
+                    try:
+                        d = date.fromisoformat(arq.stem)
+                    except ValueError:
+                        continue
+                    if d <= data_limite:
+                        datas.add(d)
+    if not datas and DIR_SILVER.exists():
+        for pasta in DIR_SILVER.iterdir():
+            if not pasta.is_dir() or not _empresa_valida(pasta.name):
+                continue
+            for sub in pasta.rglob("*"):
+                if sub.is_dir():
+                    try:
+                        d = date.fromisoformat(sub.name)
+                    except ValueError:
+                        continue
+                    if d <= data_limite:
+                        datas.add(d)
+    return sorted(datas)
+
+
+def main(report_date: date | None = None, force_local: bool = False, backfill: bool = False):
     usar_s3_ram = bool(AWS_BUCKET_GOLD) and not force_local
     cache = load_cache(use_disk=not usar_s3_ram)
     instancias_bd = carregar_instancias_bd()
+    destino = f"s3://{AWS_BUCKET_GOLD}" if usar_s3_ram else str(DIR_GOLD_COSTS)
 
+    if backfill:
+        data_limite = _resolver_report_date(report_date)
+        datas = (
+            _listar_datas_disponiveis_s3(AWS_BUCKET_GOLD, data_limite)
+            if usar_s3_ram
+            else _listar_datas_disponiveis_local(data_limite)
+        )
+        if not datas:
+            print(f"[INFO] Nenhuma data histórica encontrada até {data_limite.isoformat()} em {destino}.")
+            return []
+        total_arquivos = []
+        agora_ref = agora_brasilia()
+        for d in datas:
+            if usar_s3_ram:
+                res = _executar_s3_em_memoria(d, instancias_bd, cache, agora=agora_ref)
+            else:
+                res = _executar_local(d, instancias_bd, cache, agora=agora_ref)
+            total_arquivos.extend(res)
+        print(f"Backfill concluído ({datas[0].isoformat()} a {datas[-1].isoformat()}): {len(total_arquivos)} arquivo(s) gerado(s) em {destino}")
+        return total_arquivos
+
+    report_date = _resolver_report_date(report_date)
     if usar_s3_ram:
         results = _executar_s3_em_memoria(report_date, instancias_bd, cache)
-        destino = f"s3://{AWS_BUCKET_GOLD}"
     else:
         results = _executar_local(report_date, instancias_bd, cache)
-        destino = str(DIR_GOLD_COSTS)
 
     print(f"Concluído ({report_date.isoformat()}): {len(results)} arquivo(s) de precificação gerado(s) em {destino}")
     return results
@@ -1321,8 +1443,9 @@ def main(report_date: date | None = None, force_local: bool = False):
 
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Precificação diária TrackCommerce (Gold -> Precificação + Histórico).")
-    parser.add_argument("--date", dest="report_date", help="Data de referência YYYY-MM-DD (padrão: ontem).")
+    parser.add_argument("--date", dest="report_date", help="Data de referência YYYY-MM-DD (padrão: ontem em Brasília).")
     parser.add_argument("--local", action="store_true", help="Força execução em pastas locais (DIR_GOLD/DIR_SILVER).")
+    parser.add_argument("--backfill", action="store_true", help="Processa todas as datas históricas disponíveis no Gold até a data limite.")
     return parser.parse_args(argv)
 
 
@@ -1330,7 +1453,7 @@ if __name__ == "__main__":
     args = _parse_args()
     data_ref = date.fromisoformat(args.report_date) if args.report_date else None
     try:
-        main(report_date=data_ref, force_local=args.local)
+        main(report_date=data_ref, force_local=args.local, backfill=args.backfill)
     except Exception as exc:
         print(f"[ERRO] Falha na execução do pricing.py: {exc}", file=sys.stderr)
         sys.exit(1)

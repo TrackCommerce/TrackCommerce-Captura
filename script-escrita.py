@@ -173,7 +173,7 @@ def normalizar_identificador(valor):
     return str(valor).strip().lower().replace("-", "").replace("_", "")
 
 
-def obter_metadados_ec2(timeout=0.3, forcar=False):
+def obter_metadados_ec2(timeout=1.0, forcar=False):
     """
     Tenta obter metadados EC2 via IMDSv2/v1 (com cache em memória). Retorna dicionário com:
     ec2_instance_id, ec2_instance_type, ec2_availability_zone, ec2_region, ec2_tenancy,
@@ -228,6 +228,8 @@ def obter_metadados_ec2(timeout=0.3, forcar=False):
             region = j.get("region")
         except Exception:
             region = None
+    if not region and az and len(az) > 1:
+        region = az[:-1]
 
     _cache_metadados_ec2 = {
         "ec2_instance_id": inst_id,
@@ -1366,7 +1368,12 @@ def executar_simulacao_24_meses():
                     "ec2_availability_zone": md.get("ec2_availability_zone"),
                     "ec2_region": md.get("ec2_region"),
                     "ec2_tenancy": md.get("ec2_tenancy"),
-                    "ec2_operating_system": "Windows" if platform.system().lower().startswith("win") else "Linux",
+                    "ec2_license_model": None,
+                    "ec2_operating_system": (
+                        "Windows" if platform.system().lower().startswith("win") else
+                        ("Linux" if platform.system().lower().startswith("linux") else platform.system())
+                    ),
+                    "ec2_preinstalled_sw": None,
                     "hardware_payload_source": "imds" if ec2_ok else "local_psutil",
                     "declared_monthly_cost": DECLARED_MONTHLY_COST,
 
