@@ -87,8 +87,18 @@ os.chdir(DIR_APP)
 # Carrega as variáveis do arquivo .env localizado no diretório da aplicação
 caminho_env = os.path.join(DIR_APP, ".env")
 load_dotenv(dotenv_path=caminho_env)
+def normalizar_url_api(url):
+    """Garante esquema http:// quando a URL da API vier sem protocolo (ex.: apenas IP ou host)."""
+    valor = (url or "").strip().rstrip("/")
+    if not valor:
+        return ""
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", valor):
+        valor = f"http://{valor.lstrip('/')}"
+    return valor
+
+
 TOKEN_INSTALACAO = os.getenv("TOKEN_INSTALACAO", "").strip()
-API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:3333").rstrip("/")
+API_BASE_URL = normalizar_url_api(os.getenv("API_BASE_URL", "")) or "http://localhost:3333"
 
 DIR_BRONZE = os.path.join(DIR_APP, "track-commerce", "bronze")
 os.makedirs(DIR_BRONZE, exist_ok=True)
@@ -296,17 +306,16 @@ def ativar_agente(identificador):
         "sistemaOperacional": platform.system(),
         "plataforma": platform.platform()
     }).encode("utf-8")
-    requisicao = urllib.request.Request(
-        f"{API_BASE_URL}/agente/ativar",
-        data=dados,
-        headers={
-            "Authorization": f"Bearer {TOKEN_INSTALACAO}",
-            "Content-Type": "application/json"
-        },
-        method="POST"
-    )
-
     try:
+        requisicao = urllib.request.Request(
+            f"{API_BASE_URL}/agente/ativar",
+            data=dados,
+            headers={
+                "Authorization": f"Bearer {TOKEN_INSTALACAO}",
+                "Content-Type": "application/json"
+            },
+            method="POST"
+        )
         with urllib.request.urlopen(requisicao, timeout=15) as resposta:
             retorno = json.loads(resposta.read().decode("utf-8"))
             print(retorno.get("mensagem", "Agente ativado com sucesso."))
@@ -314,8 +323,8 @@ def ativar_agente(identificador):
     except urllib.error.HTTPError as erro:
         mensagem = erro.read().decode("utf-8", errors="replace")
         print(f"Falha ao ativar agente (HTTP {erro.code}): {mensagem}")
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as erro:
-        print(f"Falha ao conectar com a API TrackCommerce: {erro}")
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as erro:
+        print(f"Falha ao conectar com a API TrackCommerce ({API_BASE_URL}): {erro}")
     return None
 
 
