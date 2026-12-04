@@ -224,11 +224,9 @@ def pricing_lookup(
 
     price_hourly = None
     basis = "parametric_estimate"
-    if boto3 and instance_type and region_code:
+    client = obter_cliente_pricing() if (instance_type and region_code) else None
+    if client is not None:
         try:
-            client = obter_cliente_pricing()
-            if client is None:
-                raise RuntimeError("Cliente pricing indisponível.")
             location_candidates = [
                 REGION_TO_LOCATION.get(region_code, ""),
                 region_code,
@@ -254,19 +252,30 @@ def pricing_lookup(
                 ]
                 for filters in tentativas_filtros:
                     resp = client.get_products(ServiceCode="AmazonEC2", Filters=filters, MaxResults=50)
+                    melhor_preco = None
                     for prod in resp.get("PriceList", []):
-                        try:
-                            j = json.loads(prod)
-                            terms = j.get("terms", {}).get("OnDemand", {})
-                            for term in terms.values():
-                                for dim in term.get("priceDimensions", {}).values():
-                                    price_str = dim.get("pricePerUnit", {}).get("USD")
-                                    if price_str and float(price_str) > 0:
-                                        price_hourly = float(price_str)
+                        j = json.loads(prod)
+                        attrs = j.get("product", {}).get("attributes", {}) or {}
+                        prod_lic = (attrs.get("licenseModel") or "").strip()
+                        terms = j.get("terms", {}).get("OnDemand", {})
+                        for term in terms.values():
+                            for dim in term.get("priceDimensions", {}).values():
+                                price_str = dim.get("pricePerUnit", {}).get("USD")
+                                if price_str and float(price_str) > 0:
+                                    val_usd = float(price_str)
+                                    if prod_lic == lic_val:
+                                        price_hourly = val_usd
                                         basis = "aws_pricing_api"
-                                        raise StopIteration
-                        except StopIteration:
+                                        break
+                                    if melhor_preco is None:
+                                        melhor_preco = val_usd
+                            if price_hourly is not None:
+                                break
+                        if price_hourly is not None:
                             break
+                    if price_hourly is None and melhor_preco is not None:
+                        price_hourly = melhor_preco
+                        basis = "aws_pricing_api"
                     if price_hourly is not None:
                         break
                 if price_hourly is not None:
@@ -494,6 +503,20 @@ def _calcular_metricas_established(registros: list[tuple[datetime, float]]):
     }
 
 
+def _texto_valido(valor, aceitar_na: bool = False) -> str | None:
+    if valor is None:
+        return None
+    texto = str(valor).strip()
+    if not texto:
+        return None
+    lower = texto.lower()
+    if lower in ("none", "null", "nan"):
+        return None
+    if lower == "na" and not aceitar_na:
+        return None
+    return texto
+
+
 def _para_int(valor) -> int | None:
     if valor is None or valor == "":
         return None
@@ -651,11 +674,11 @@ def analisar_gold_instancia(
     ram_atual = ((atual_json or {}).get("ram") or {}).get("atual") or {}
     disco_atual = ((atual_json or {}).get("disco") or {}).get("atual") or {}
 
-    def _infra(campo, fallback=None):
-        v = infra_hist.get(campo)
-        if v is None or v == "":
-            v = infra_atual.get(campo)
-        return v if v not in (None, "") else fallback
+    def _infra(campo, fallback=None, aceitar_na: bool = False):
+        v = _texto_valido(infra_hist.get(campo), aceitar_na=aceitar_na)
+        if v is None:
+            v = _texto_valido(infra_atual.get(campo), aceitar_na=aceitar_na)
+        return v if v is not None else fallback
 
     ident_real = maquina.get("identifier") or maquina.get("identifier_canonico") or ""
     downtime_info = calcular_tempo_downtime_alertas(alertas_json, ident_real, report_date, agora=agora)
@@ -669,7 +692,7 @@ def analisar_gold_instancia(
         "ec2_region": _infra("ec2_region"),
         "ec2_operating_system": _infra("ec2_operating_system", maquina.get("os")),
         "ec2_tenancy": _infra("ec2_tenancy"),
-        "ec2_preinstalled_sw": _infra("ec2_preinstalled_sw"),
+        "ec2_preinstalled_sw": _infra("ec2_preinstalled_sw", aceitar_na=True),
         "ec2_license_model": _infra("ec2_license_model"),
         **metricas_est,
         **downtime_info,
@@ -724,12 +747,12 @@ def analyze_silver_for_instance(
         **downtime_info,
     }
     if last_row:
-        result["ec2_instance_type"] = last_row.get("ec2_instance_type") or last_row.get("instance_type")
-        result["ec2_region"] = last_row.get("ec2_region") or last_row.get("region")
-        result["ec2_operating_system"] = last_row.get("ec2_operating_system") or last_row.get("os")
-        result["ec2_tenancy"] = last_row.get("ec2_tenancy")
-        result["ec2_preinstalled_sw"] = last_row.get("ec2_preinstalled_sw")
-        result["ec2_license_model"] = last_row.get("ec2_license_model")
+        result["ec2_instance_type"] = _texto_valido(last_row.get("ec2_instance_type")) or _texto_valido(last_row.get("instance_type"))
+        result["ec2_region"] = _texto_valido(last_row.get("ec2_region")) or _texto_valido(last_row.get("region"))
+        result["ec2_operating_system"] = _texto_valido(last_row.get("ec2_operating_system")) or _texto_valido(last_row.get("os"))
+        result["ec2_tenancy"] = _texto_valido(last_row.get("ec2_tenancy"))
+        result["ec2_preinstalled_sw"] = _texto_valido(last_row.get("ec2_preinstalled_sw"), aceitar_na=True)
+        result["ec2_license_model"] = _texto_valido(last_row.get("ec2_license_model"))
         dec = _para_float(last_row.get("declared_monthly_cost"))
         if dec is not None:
             result["declared_monthly_cost"] = dec
@@ -857,6 +880,23 @@ def _carregar_alertas_empresa_local(empresa_id: str, cache_alertas: dict) -> dic
     return doc
 
 
+def _chave_s3_gold(subcaminho: str) -> str:
+    limpo = subcaminho.strip("/")
+    return f"{GOLD_PREFIX}/{limpo}" if GOLD_PREFIX else limpo
+
+
+def _extrair_partes_historico_s3(key: str) -> tuple[str, str, str] | None:
+    limpo = (key or "").strip("/")
+    if GOLD_PREFIX:
+        prefixo = f"{GOLD_PREFIX}/"
+        if limpo.startswith(prefixo):
+            limpo = limpo[len(prefixo):]
+    partes = limpo.split("/")
+    if len(partes) != 4 or partes[2] != "historico" or not partes[3].endswith(".json"):
+        return None
+    return partes[0], partes[1], partes[3][:-5]
+
+
 def _listar_entradas_gold_s3(bucket: str, report_date: date) -> list[dict]:
     """
     Lista em RAM os objetos do Bucket Gold no padrão:
@@ -867,27 +907,32 @@ def _listar_entradas_gold_s3(bucket: str, report_date: date) -> list[dict]:
     if s3 is None:
         return []
 
-    alvo_sufixo = f"/historico/{report_date.isoformat()}.json"
+    alvo_data = report_date.isoformat()
     entradas = []
+    seen = set()
     paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=bucket):
+    list_kwargs = {"Bucket": bucket}
+    if GOLD_PREFIX:
+        list_kwargs["Prefix"] = f"{GOLD_PREFIX}/"
+    for page in paginator.paginate(**list_kwargs):
         for obj in page.get("Contents", []):
             key = (obj.get("Key") or "").strip("/")
-            if not key.endswith(alvo_sufixo):
+            extraido = _extrair_partes_historico_s3(key)
+            if not extraido:
                 continue
-            partes = key.split("/")
-            if len(partes) != 4 or partes[2] != "historico":
+            empresa, identifier, data_str = extraido
+            if data_str != alvo_data or not _empresa_valida(empresa):
                 continue
-            empresa, identifier = partes[0], partes[1]
-            if not _empresa_valida(empresa):
+            if key in seen:
                 continue
+            seen.add(key)
             entradas.append(
                 {
                     "empresa": empresa,
                     "identifier": identifier,
                     "key_historico": key,
-                    "key_atual": f"{empresa}/{identifier}/atual.json",
-                    "key_dashboard": f"{empresa}/{identifier}/dashboard.json",
+                    "key_atual": _chave_s3_gold(f"{empresa}/{identifier}/atual.json"),
+                    "key_dashboard": _chave_s3_gold(f"{empresa}/{identifier}/dashboard.json"),
                 }
             )
     return entradas
@@ -1027,6 +1072,8 @@ def _processar_instancia(
             print(f"[INFO] Instância '{identifier}' inativa ou não cadastrada no BD; atualização de preço ignorada.")
             return None
         rate_used = inst_bd["valor_por_established"]
+        if rate_used is None:
+            rate_used = DEFAULT_VALUE_PER_ESTABLISHED
         if inst_bd.get("empresa_id") and _empresa_valida(inst_bd["empresa_id"]):
             empresa_id = inst_bd["empresa_id"]
         if inst_bd.get("empresa_nome"):
@@ -1153,12 +1200,12 @@ def _executar_s3_em_memoria(
             continue
         emp_nome = grupo.get("empresa_nome")
         doc_precificacao = _montar_arquivo_precificacao_empresa(report_date, emp_id, emp_nome, itens)
-        key_precificacao = f"{emp_id}/precificacao_{report_date.isoformat()}.json"
+        key_precificacao = _chave_s3_gold(f"{emp_id}/precificacao_{report_date.isoformat()}.json")
         if not s3_put_json(AWS_BUCKET_GOLD, key_precificacao, doc_precificacao):
             raise RuntimeError(f"Falha ao gravar s3://{AWS_BUCKET_GOLD}/{key_precificacao}")
         chaves_geradas.append(key_precificacao)
 
-        key_hist = f"{emp_id}/pricing_history.json"
+        key_hist = _chave_s3_gold(f"{emp_id}/pricing_history.json")
         hist = s3_get_json(AWS_BUCKET_GOLD, key_hist)
         for item in itens:
             hist = _atualizar_historico_empresa(
@@ -1353,15 +1400,18 @@ def _listar_datas_disponiveis_s3(bucket: str, data_limite: date) -> list[date]:
         return []
     datas = set()
     paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=bucket):
+    list_kwargs = {"Bucket": bucket}
+    if GOLD_PREFIX:
+        list_kwargs["Prefix"] = f"{GOLD_PREFIX}/"
+    for page in paginator.paginate(**list_kwargs):
         for obj in page.get("Contents", []):
             key = (obj.get("Key") or "").strip("/")
-            partes = key.split("/")
-            if len(partes) != 4 or partes[2] != "historico" or not partes[3].endswith(".json"):
+            extraido = _extrair_partes_historico_s3(key)
+            if not extraido:
                 continue
-            if not _empresa_valida(partes[0]):
+            empresa, _identifier, data_str = extraido
+            if not _empresa_valida(empresa):
                 continue
-            data_str = partes[3][:-5]
             try:
                 d = date.fromisoformat(data_str)
             except ValueError:
