@@ -352,7 +352,7 @@ HEADER_SISTEMA = [
 
     # CPU
     "cpu_percent", "cpu_por_nucleo", "cpu_freq_current", "cpu_freq_min", "cpu_freq_max",
-    "cpu_count_logical", "cpu_count_physical", "process_count", "thread_count",
+    "cpu_count_logical", "cpu_count_physical", "process_count", "thread_count", "cpu_run_queue",
 
     # CPU Times
     "cpu_user", "cpu_system", "cpu_idle", "cpu_nice", "cpu_iowait",
@@ -399,7 +399,7 @@ HEADER_PARTICOES = [
 HEADER_PROCESSOS = [
     "identifier", "timestamp", "pid", "ppid", "name", "username", "status",
     "cpu_percent", "memory_percent", "memory_rss_mb", "memory_vms_mb",
-    "num_threads", "read_bytes", "write_bytes"
+    "num_threads", "read_bytes", "write_bytes", "create_time"
 ]
 
 HEADER_CONEXOES_REDE = [
@@ -528,9 +528,61 @@ def coletar_particoes(timestamp):
     return linhas
 
 
+def coletar_fila_cpu(nucleos_logicos=None):
+    """
+    Mede threads prontas aguardando CPU sem dependências externas.
+    - Linux: lê procs_running de /proc/stat e desconta as em execução (até os núcleos lógicos).
+    - Windows: consulta Processor Queue Length via pdh.dll nativo (ctypes).
+    - Outros sistemas: retorna None (indisponível).
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/stat", "r", encoding="utf-8") as f:
+                for linha in f:
+                    if linha.startswith("procs_running "):
+                        executaveis = int(linha.split()[1])
+                        ativos = max(1, int(nucleos_logicos or 1))
+                        return max(0, executaveis - ativos)
+        except Exception:
+            return None
+        return None
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            pdh = ctypes.windll.pdh
+            query = ctypes.c_void_p()
+            counter = ctypes.c_void_p()
+            if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
+                return None
+            try:
+                caminho = r"\System\Processor Queue Length"
+                if pdh.PdhAddEnglishCounterW(query, caminho, 0, ctypes.byref(counter)) != 0:
+                    return None
+                if pdh.PdhCollectQueryData(query) != 0:
+                    return None
+
+                class PDH_FMT_COUNTERVALUE(ctypes.Structure):
+                    _fields_ = [("CStatus", wintypes.DWORD), ("longValue", ctypes.c_long)]
+
+                valor = PDH_FMT_COUNTERVALUE()
+                # PDH_FMT_LONG = 0x00000100
+                if pdh.PdhGetFormattedCounterValue(counter, 0x00000100, None, ctypes.byref(valor)) != 0:
+                    return None
+                return max(0, int(valor.longValue))
+            finally:
+                pdh.PdhCloseQuery(query)
+        except Exception:
+            return None
+
+    return None
+
+
 def coletar_processos(timestamp):
     atributos = ["pid", "ppid", "name", "username", "status", "cpu_percent",
-                 "memory_percent", "memory_info", "num_threads", "io_counters"]
+                 "memory_percent", "memory_info", "num_threads", "io_counters", "create_time"]
     linhas = []
     for proc in psutil.process_iter(attrs=atributos, ad_value=None):
         try:
@@ -541,6 +593,11 @@ def coletar_processos(timestamp):
             vms_mb = round(mem.vms / (1024 ** 2), 2) if mem and getattr(mem, "vms", None) else None
             cpu = info.get("cpu_percent")
             ram = info.get("memory_percent")
+            ct = info.get("create_time")
+            inicio_proc = (
+                datetime.datetime.fromtimestamp(ct).strftime("%Y-%m-%d %H:%M:%S")
+                if ct is not None else None
+            )
 
             linhas.append([
                 mach_uuid, timestamp, info.get("pid"), info.get("ppid"), info.get("name"),                
@@ -549,7 +606,8 @@ def coletar_processos(timestamp):
                 round(ram, 2) if ram is not None else None,
                 rss_mb, vms_mb, info.get("num_threads"),
                 getattr(io, "read_bytes", None) if io else None,
-                getattr(io, "write_bytes", None) if io else None
+                getattr(io, "write_bytes", None) if io else None,
+                inicio_proc
             ])
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
             continue
@@ -957,6 +1015,7 @@ def coletar_ciclo():
         vcpus = int(psutil.cpu_count(logical=True) or 1)
     except Exception:
         vcpus = None
+    cpu_run_queue = coletar_fila_cpu(vcpus)
     try:
         ram_gb = round(memoria.total / (1024 ** 3), 2) if memoria and getattr(memoria, "total", None) else None
     except Exception:
@@ -1016,6 +1075,7 @@ def coletar_ciclo():
         "cpu_count_physical": psutil.cpu_count(logical=False),
         "process_count": len(psutil.pids()),
         "thread_count": total_threads,
+        "cpu_run_queue": cpu_run_queue,
 
         # CPU Times
         "cpu_user": getattr(tempos, "user", None),
