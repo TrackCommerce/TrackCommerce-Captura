@@ -13,6 +13,7 @@ except ImportError:
     ZoneInfo = None
 import os
 import platform
+import re
 import socket
 import subprocess
 import sys
@@ -729,10 +730,125 @@ def consultar_globalping_unico(target_host, regiao="BR"):
     return None
 
 
-def obter_globalping_15m(target_host, regiao="BR"):
-    """Garante no máximo 1 consulta bem-sucedida ao Globalping por janela de 15 minutos, com retry curto em falha."""
+PING_LOCAL_TARGETS = ("1.1.1.1", "8.8.8.8")
+
+
+def _interpretar_saida_ping_local(saida, pacotes_enviados):
+    """Extrai (latencia_ms, perda_pct, perda_pacotes) da saída do ping em Linux, macOS ou Windows (PT/EN)."""
+    if not saida:
+        return None, 100.0, pacotes_enviados
+
+    # 1) Pacotes recebidos / perdidos
+    recebidos = None
+    m_unix = re.search(r"(\d+)\s+packets?\s+transmitted,\s+(\d+)\s+(?:packets?\s+)?received", saida, re.IGNORECASE)
+    if not m_unix:
+        m_unix = re.search(r"(\d+)\s+pacotes?\s+transmitidos,\s+(\d+)\s+recebidos", saida, re.IGNORECASE)
+    if m_unix:
+        pacotes_enviados = max(1, int(m_unix.group(1)))
+        recebidos = int(m_unix.group(2))
+    else:
+        m_win = re.search(
+            r"(?:Sent|Enviados)\s*=\s*(\d+),\s*(?:Received|Recebidos)\s*=\s*(\d+),\s*(?:Lost|Perdidos)\s*=\s*(\d+)",
+            saida,
+            re.IGNORECASE,
+        )
+        if m_win:
+            pacotes_enviados = max(1, int(m_win.group(1)))
+            recebidos = int(m_win.group(2))
+
+    # 2) Tempos individuais por resposta (funciona em qualquer idioma Linux/macOS/Windows)
+    tempos_individuais = []
+    for m in re.finditer(r"(?:time|tempo)\s*([=<])\s*(\d+(?:[.,]\d+)?)\s*ms", saida, re.IGNORECASE):
+        op, num_txt = m.group(1), m.group(2).replace(",", ".")
+        try:
+            val = float(num_txt)
+            if op == "<" and val == 1.0:
+                val = 0.5
+            tempos_individuais.append(val)
+        except ValueError:
+            pass
+
+    if recebidos is None:
+        recebidos = min(pacotes_enviados, len(tempos_individuais))
+
+    perda_pacotes = max(0, pacotes_enviados - recebidos)
+    perda_pct = round((perda_pacotes / max(1, pacotes_enviados)) * 100.0, 2)
+
+    # 3) Latência média (resumo Linux/macOS, resumo Windows ou média dos tempos individuais)
+    latencia = None
+    m_rtt = re.search(
+        r"(?:rtt|round-trip)\s+min/avg/max/(?:mdev|stddev)\s*=\s*[\d.,]+/([\d.,]+)/",
+        saida,
+        re.IGNORECASE,
+    )
+    if m_rtt:
+        latencia = round(float(m_rtt.group(1).replace(",", ".")), 2)
+    else:
+        m_win_avg = re.search(r"(?:Average|M[eé]dia)\s*=\s*(\d+(?:[.,]\d+)?)\s*ms", saida, re.IGNORECASE)
+        if m_win_avg:
+            latencia = round(float(m_win_avg.group(1).replace(",", ".")), 2)
+        elif tempos_individuais:
+            latencia = round(sum(tempos_individuais) / len(tempos_individuais), 2)
+
+    return latencia, perda_pct, perda_pacotes
+
+
+def consultar_ping_local_saida(regiao="BR", pacotes=None):
+    """
+    Fallback para máquinas comuns (Linux/Windows/macOS fora da AWS atrás de NAT/CGNAT):
+    mede latência e perda de pacotes de saída (máquina -> internet) usando ping nativo do SO.
+    """
+    qtd = max(1, min(16, int(pacotes or GLOBALPING_PACKETS)))
+    sistema = platform.system().lower()
+    alvos_env = os.getenv("PING_LOCAL_TARGET", "").strip()
+    alvos = (alvos_env,) if alvos_env else PING_LOCAL_TARGETS
+    ultimo_resultado = None
+
+    for host in alvos:
+        if sistema.startswith("win"):
+            cmd = ["ping", "-n", str(qtd), "-w", "2000", host]
+        elif sistema == "darwin":
+            cmd = ["ping", "-c", str(qtd), "-W", "2000", host]
+        else:
+            cmd = ["ping", "-c", str(qtd), "-W", "2", host]
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=max(10, qtd * 3 + 4),
+            )
+            saida = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            latencia, perda_pct, perda_pacotes = _interpretar_saida_ping_local(saida, qtd)
+            resultado = {
+                "regiao": regiao,
+                "target": host,
+                "latencia_ms": latencia,
+                "perda_pct": perda_pct,
+                "perda_pacotes": perda_pacotes,
+            }
+            ultimo_resultado = resultado
+            if latencia is not None:
+                print(f"[Ping Local] {host} (saída): latência={latencia}ms, perda={perda_pacotes} pcts ({perda_pct}%)")
+                return resultado
+        except Exception as erro:
+            print(f"[AVISO Ping Local] Falha ao executar ping de saída ({host}): {erro}")
+
+    if ultimo_resultado is not None:
+        print(
+            f"[Ping Local] {ultimo_resultado['target']} (saída): latência=N/A, "
+            f"perda={ultimo_resultado['perda_pacotes']} pcts ({ultimo_resultado['perda_pct']}%)"
+        )
+    return ultimo_resultado
+
+
+def obter_globalping_15m(target_host, regiao="BR", permitir_fallback_local=False):
+    """Garante no máximo 1 consulta bem-sucedida por janela de 15 minutos, com retry curto em falha e fallback local fora de EC2."""
     global _ultimo_globalping_sucesso_ts, _ultima_tentativa_globalping_ts, _ultimo_globalping_dado
-    if not target_host:
+    if not target_host and not permitir_fallback_local:
         return None
     agora = time.monotonic()
     precisa_atualizar = (
@@ -745,7 +861,12 @@ def obter_globalping_15m(target_host, regiao="BR"):
     )
     if precisa_atualizar and pode_tentar:
         _ultima_tentativa_globalping_ts = agora
-        resultado = consultar_globalping_unico(target_host, regiao)
+        resultado = consultar_globalping_unico(target_host, regiao) if target_host else None
+        if permitir_fallback_local and (resultado is None or resultado.get("latencia_ms") is None):
+            print("[Globalping] Sem resposta externa (NAT/CGNAT); executando ping local de saída...")
+            resultado_local = consultar_ping_local_saida(regiao)
+            if resultado_local is not None:
+                resultado = resultado_local
         if resultado is not None:
             _ultimo_globalping_sucesso_ts = agora
             _ultimo_globalping_dado = resultado
@@ -845,7 +966,12 @@ def coletar_ciclo():
     md = obter_metadados_ec2()
     ec2_ok = md.get("_ec2_metadata_ok", False)
     target_globalping = resolver_alvo_globalping(md)
-    gp = obter_globalping_15m(target_globalping, GLOBALPING_REGIAO) or {}
+    permitir_fallback_local = (not ec2_ok) and (not GLOBALPING_TARGET)
+    gp = obter_globalping_15m(
+        target_globalping,
+        GLOBALPING_REGIAO,
+        permitir_fallback_local=permitir_fallback_local,
+    ) or {}
 
     dados = {
         "identifier": mach_uuid,
