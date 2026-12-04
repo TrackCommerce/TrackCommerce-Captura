@@ -29,8 +29,12 @@ import shutil
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, unquote_plus
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
 
 import pandas as pd
 
@@ -685,7 +689,13 @@ def calcular_proximo_pico(caminho_eventos=ARQUIVO_EVENTOS):
     except (OSError, json.JSONDecodeError):
         return None
 
-    hoje = datetime.now().date()
+    if ZoneInfo is not None:
+        try:
+            hoje = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+        except Exception:
+            hoje = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=-3))).date()
+    else:
+        hoje = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=-3))).date()
     dias_semana = ["segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo"]
     proximo = None
 

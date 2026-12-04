@@ -6,6 +6,10 @@
 import csv
 import datetime
 import json
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
 import os
 import platform
 import socket
@@ -51,6 +55,17 @@ def obter_regiao_instancia():
         return regiao or None
     except Exception:
         return None
+
+
+def agora_brasilia():
+    """Retorna data/hora atual sempre no fuso horário de Brasília (America/Sao_Paulo, UTC-3)."""
+    if ZoneInfo is not None:
+        try:
+            return datetime.datetime.now(ZoneInfo("America/Sao_Paulo")).replace(tzinfo=None)
+        except Exception:
+            pass
+    fuso_brt = datetime.timezone(datetime.timedelta(hours=-3))
+    return datetime.datetime.now(datetime.timezone.utc).astimezone(fuso_brt).replace(tzinfo=None)
 
 
 # configuração
@@ -394,7 +409,7 @@ def obter_caminhos_dia(data_ref=None):
     Retorna a data de referência (YYYY-MM-DD) e os caminhos particionados por dia.
     Evita crescimento infinito dos CSVs e mantém a ordem de envio (auxiliares antes de sistema).
     """
-    data_str = data_ref or datetime.datetime.now().strftime("%Y-%m-%d")
+    data_str = data_ref or agora_brasilia().strftime("%Y-%m-%d")
     pasta_dia = os.path.join(DIR_BRONZE, data_str)
     os.makedirs(pasta_dia, exist_ok=True)
     return data_str, {
@@ -682,7 +697,7 @@ def obter_globalping_15m(target_host, regiao="BR"):
 def coletar_ciclo():
     global ultima_amostra_rede
 
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    timestamp = agora_brasilia().strftime("%Y-%m-%d %H:%M:%S")
 
     # CPU
     por_nucleo = psutil.cpu_percent(interval=INTERVALO_CPU, percpu=True)
@@ -1057,7 +1072,7 @@ def GerarAlertaRede(em_alerta, hora_decimal):
 
 def _meses_anteriores(qtd_meses):
     """Retorna lista de tuplas (ano, mes) dos últimos N meses em ordem cronológica."""
-    hoje = datetime.date.today()
+    hoje = agora_brasilia().date()
     ano, mes = hoje.year, hoje.month
     lista = []
     for _ in range(qtd_meses):
@@ -1088,7 +1103,7 @@ def executar_simulacao_24_meses():
     md = obter_metadados_ec2()
     ec2_ok = md.get("_ec2_metadata_ok", False)
     boot_ts = psutil.boot_time()
-    hoje = datetime.date.today()
+    hoje = agora_brasilia().date()
 
     # Contadores acumulados para manter coerência nos deltas da ETL
     acum = {
@@ -1264,7 +1279,7 @@ Envio ao S3: {"ATIVADO (a cada " + str(INTERVALO_UPLOAD_S) + "s)" if AWS_ENVIAR 
 {'=' * 100}
 ''')
 
-dia_atual_coleta = datetime.datetime.now().strftime("%Y-%m-%d")
+dia_atual_coleta = agora_brasilia().strftime("%Y-%m-%d")
 
 try:
     if SIMULAR_HISTORICO:
