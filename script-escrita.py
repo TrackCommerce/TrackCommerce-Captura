@@ -5,6 +5,7 @@
 """
 import csv
 import datetime
+import ipaddress
 import json
 try:
     from zoneinfo import ZoneInfo
@@ -610,6 +611,63 @@ ultima_amostra_rede = None
 _ultimo_globalping_sucesso_ts = None
 _ultima_tentativa_globalping_ts = None
 _ultimo_globalping_dado = None
+_cache_ipv4_externo = None
+_ts_ipv4_externo = None
+INTERVALO_CACHE_IP_EXTERNO_S = 900
+INTERVALO_RETRY_IP_EXTERNO_S = 60
+SERVICOS_IPV4_EXTERNOS = (
+    "https://api.ipify.org",
+    "https://checkip.amazonaws.com",
+)
+
+
+def obter_ipv4_publico_externo(timeout=3.0, forcar=False):
+    """
+    Descobre o IPv4 público da própria máquina fora da AWS (Linux, Windows ou macOS)
+    consultando serviços IPv4-only com cache em memória (15 min) e retry curto (60s) em falha.
+    """
+    global _cache_ipv4_externo, _ts_ipv4_externo
+    agora = time.monotonic()
+    if not forcar and _ts_ipv4_externo is not None:
+        ttl = INTERVALO_CACHE_IP_EXTERNO_S if _cache_ipv4_externo else INTERVALO_RETRY_IP_EXTERNO_S
+        if (agora - _ts_ipv4_externo) < ttl:
+            return _cache_ipv4_externo
+
+    ip_encontrado = None
+    for url in SERVICOS_IPV4_EXTERNOS:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "TrackCommerce-Captura/1.0"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                candidato = resp.read().decode("utf-8", errors="ignore").strip()
+            ip_valido = ipaddress.IPv4Address(candidato)
+            if not (ip_valido.is_private or ip_valido.is_loopback or ip_valido.is_link_local):
+                ip_encontrado = str(ip_valido)
+                break
+        except Exception:
+            continue
+
+    _cache_ipv4_externo = ip_encontrado
+    _ts_ipv4_externo = agora
+    return ip_encontrado
+
+
+def resolver_alvo_globalping(md):
+    """
+    Define em tempo de execução o alvo que o Globalping irá pingar, nesta ordem:
+    1) GLOBALPING_TARGET (override manual opcional via .env)
+    2) ec2_public_ip (metadados IMDS da própria instância EC2)
+    3) IPv4 público externo (api.ipify.org -> checkip.amazonaws.com) para Linux/Windows fora da AWS
+    """
+    if GLOBALPING_TARGET:
+        return GLOBALPING_TARGET
+    ip_ec2 = md.get("ec2_public_ip") if isinstance(md, dict) else None
+    if ip_ec2:
+        return ip_ec2
+    return obter_ipv4_publico_externo()
 
 
 def consultar_globalping_unico(target_host, regiao="BR"):
@@ -786,7 +844,7 @@ def coletar_ciclo():
         disk_gb = None
     md = obter_metadados_ec2()
     ec2_ok = md.get("_ec2_metadata_ok", False)
-    target_globalping = GLOBALPING_TARGET or md.get("ec2_public_ip")
+    target_globalping = resolver_alvo_globalping(md)
     gp = obter_globalping_15m(target_globalping, GLOBALPING_REGIAO) or {}
 
     dados = {
