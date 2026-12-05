@@ -1,8 +1,4 @@
-"""
-==========================================================================================
- TRACK COMMERCE - CAPTURA DE MÉTRICAS
-==========================================================================================
-"""
+
 import csv
 import datetime
 import ipaddress
@@ -31,7 +27,6 @@ except ImportError as erro:
     print(f"\n{'=' * 100}\nErro ao carregar a biblioteca python-dotenv: {erro}\nInstale com: pip install python-dotenv\n{'=' * 100}")
     sys.exit(1)
 
-# Bibliotecas externas
 try:
     import psutil
 except ImportError as erro:
@@ -71,7 +66,7 @@ def agora_brasilia():
 
 
 # configuração
-#diretório padrão da aplicação
+# diretório padrão da aplicação
 
 
 def diretorio_aplicacao():
@@ -87,6 +82,8 @@ os.chdir(DIR_APP)
 # Carrega as variáveis do arquivo .env localizado no diretório da aplicação
 caminho_env = os.path.join(DIR_APP, ".env")
 load_dotenv(dotenv_path=caminho_env)
+
+
 def normalizar_url_api(url):
     """Garante esquema http:// quando a URL da API vier sem protocolo (ex.: apenas IP ou host)."""
     valor = (url or "").strip().rstrip("/")
@@ -147,11 +144,6 @@ GLOBALPING_PACKETS = max(1, min(16, int(os.getenv("GLOBALPING_PACKETS", "4"))))
 GLOBALPING_RETRY_S = max(15, int(os.getenv("GLOBALPING_RETRY_S", "60")))
 
 
-
-
-# ==========================================================================================
-# BANNER
-# ==========================================================================================
 
 print(f'''
 {'=' * 100}
@@ -333,21 +325,20 @@ identificador_canonico = normalizar_identificador(mach_uuid)
 print(f"Identificador da Máquina: {mach_uuid} (canônico: {identificador_canonico})")
 
 
-#Para testar localmente:
-#registro_agente = {
-#  "id_empresa": 1,
-#    "empresa": "Teste Local"
-#}
+# Para testar localmente:
+# registro_agente = {
+#     "id_empresa": 1,
+#     "empresa": "Teste Local"
+# }
 
 
-#Para testar não localmente:
+# Para testar não localmente:
 registro_agente = ativar_agente(str(mach_uuid))
 if registro_agente is None:
     sys.exit(1)
 
 
 # cabeçalhos do csv
-
 
 HEADER_SISTEMA = [
     # Identificação
@@ -385,7 +376,7 @@ HEADER_SISTEMA = [
     "disk_read_time", "disk_write_time",
 
     # Rede (contadores acumulados)
-    "network_bytes_sent", "network_bytes_recv","network_packets_sent", "network_packets_recv",
+    "network_bytes_sent", "network_bytes_recv", "network_packets_sent", "network_packets_recv",
     "network_errin", "network_errout",
     "network_dropin", "network_dropout",
 
@@ -445,9 +436,7 @@ def gravar_csv(caminho, cabecalho, linhas):
         writer.writerows(linhas)
 
 
-
 # ENVIO OPCIONAL AO S3 (boto3)
-
 
 _cliente_s3 = None
 _s3_desativado = False
@@ -518,8 +507,7 @@ def enviar_arquivos_s3(data_ref=None):
             print(f"[AVISO] Falha ao enviar {caminho} ao S3: {erro}")
 
 
-
-# coletas detalhadas 
+# coletas detalhadas
 
 
 def coletar_particoes(timestamp):
@@ -609,7 +597,7 @@ def coletar_processos(timestamp):
             )
 
             linhas.append([
-                mach_uuid, timestamp, info.get("pid"), info.get("ppid"), info.get("name"),                
+                mach_uuid, timestamp, info.get("pid"), info.get("ppid"), info.get("name"),
                 info.get("username"), info.get("status"),
                 round(cpu, 2) if cpu is not None else None,
                 round(ram, 2) if ram is not None else None,
@@ -1177,39 +1165,172 @@ def coletar_ciclo():
           f"Disco Raiz={d_root_pct}% | Conexões={len(conexoes_detalhadas)} | Processos={len(processos)}")
     return data_str
 
-    # ==========================================================================================
+
+# ==========================================================================================
 # SIMULAÇÃO HISTÓRICA (ÚLTIMOS 24 MESES - CAPTURA DE 3 EM 3 MIN)
 # ==========================================================================================
 
-def GerarAlerta(dia):
+# Pesos sazonais típicos de e-commerce no Brasil (mês -> multiplicador de carga/alertas)
+PESO_MENSAL_ECOMMERCE = {
+    1: 0.72,   # Janeiro (pós-festas)
+    2: 0.78,   # Fevereiro
+    3: 0.96,   # Março (Dia do Consumidor)
+    4: 0.92,   # Abril (Páscoa)
+    5: 1.28,   # Maio (Dia das Mães)
+    6: 1.18,   # Junho (Dia dos Namorados)
+    7: 0.85,   # Julho
+    8: 1.08,   # Agosto (Dia dos Pais)
+    9: 0.90,   # Setembro
+    10: 1.15,  # Outubro (Dia das Crianças)
+    11: 1.70,  # Novembro (11.11 + Black Friday + Cyber Monday)
+    12: 1.55,  # Dezembro (12.12 + Natal)
+}
+
+FERIADOS_E_PICOS_FIXOS = {
+    (1, 1),    # Ano Novo
+    (3, 15),   # Dia do Consumidor
+    (4, 21),   # Tiradentes
+    (5, 1),    # Dia do Trabalho
+    (6, 12),   # Dia dos Namorados
+    (9, 7),    # Independência
+    (10, 12),  # Dia das Crianças
+    (11, 2),   # Finados
+    (11, 11),  # 11.11
+    (11, 15),  # Proclamação da República
+    (11, 20),  # Consciência Negra
+    (12, 12),  # 12.12
+    (12, 25),  # Natal
+}
+
+
+def _eh_feriado_ou_pico_ecommerce(dia):
+    """Identifica feriados nacionais e grandes datas comerciais móveis (Mães, Pais, Black Friday)."""
+    if (dia.month, dia.day) in FERIADOS_E_PICOS_FIXOS:
+        return True
+    # Dia das Mães: 2º domingo de maio
+    if dia.month == 5 and dia.weekday() == 6 and 8 <= dia.day <= 14:
+        return True
+    # Dia dos Pais: 2º domingo de agosto
+    if dia.month == 8 and dia.weekday() == 6 and 8 <= dia.day <= 14:
+        return True
+    # Black Friday: 4ª sexta-feira de novembro (e fim de semana/Cyber Monday próximos)
+    if dia.month == 11 and 22 <= dia.day <= 30 and dia.weekday() in (4, 5, 6, 0):
+        return True
+    return False
+
+
+def _sortear_janela_alerta(preferir_noite=True, duracao_min=None):
     """
-    Aleatoriza quais componentes terão alerta no dia.
-    Retorna mapa no formato: [CPU, RAM, DISCO, REDE, DOWNTIME]
-    Valores com 1 geram alerta (ou downtime de 24 min) naquele dia.
+    Sorteia uma janela (inicio_min, fim_min) em minutos do dia.
+    Quando preferir_noite=True, ~75% das janelas caem próximas de 20h-22h (1170..1350).
     """
-    return [
-        1 if random.random() < 0.18 else 0,  # CPU
-        1 if random.random() < 0.15 else 0,  # RAM
-        1 if random.random() < 0.12 else 0,  # DISCO
-        1 if random.random() < 0.15 else 0,  # REDE
-        1 if random.random() < 0.05 else 0,  # DOWNTIME (24 min)
-    ]
-
-
-def _fator_horario(hora_decimal):
-    """Curva suave que simula maior carga no horário comercial (pico ~14h)."""
-    return 0.5 + 0.5 * math.sin((hora_decimal - 8.0) * math.pi / 12.0)
-
-
-def GerarAlertaCPU(em_alerta, hora_decimal, vcpus):
-    """Gera métricas de CPU ao longo do dia (alto uso se em_alerta == 1)."""
-    fator = _fator_horario(hora_decimal)
-    if em_alerta:
-        cpu_pct = round(min(99.5, max(78.0, 82.0 + fator * 14.0 + random.uniform(-3.0, 3.5))), 1)
-        load_1m = round(vcpus * random.uniform(0.95, 1.45), 2)
+    dur = duracao_min or random.choice([18, 24, 30, 45, 60])
+    if preferir_noite and random.random() < 0.75:
+        ini = random.randint(1170, 1320)  # 19:30 até 22:00
     else:
-        cpu_pct = round(min(68.0, max(8.0, 18.0 + fator * 26.0 + random.uniform(-4.0, 4.0))), 1)
-        load_1m = round(vcpus * random.uniform(0.15, 0.55), 2)
+        ini = random.randint(660, 1170)   # 11:00 até 19:30
+    ini = (ini // 3) * 3
+    fim = min(1440, ini + dur)
+    return (ini, fim)
+
+
+def _minuto_em_janelas(minuto_dia, janelas):
+    return any(ini <= minuto_dia < fim for ini, fim in janelas)
+
+
+def GerarAlerta(dia, fator_mes=1.0):
+    """
+    Planeja os eventos do dia conforme sazonalidade mensal, fim de semana e feriados.
+    Retorna dicionário com janelas de alerta por componente e janelas de downtime (>= 6 min).
+    """
+    eh_fds = dia.weekday() >= 5
+    eh_feriado = _eh_feriado_ou_pico_ecommerce(dia)
+
+    mult_dia = fator_mes
+    if eh_fds:
+        mult_dia *= 1.45   # mais alertas nos finais de semana
+    if eh_feriado:
+        mult_dia *= 1.75   # picos em feriados / datas comerciais
+
+    # Probabilidades diárias calibradas por componente
+    prob_cpu = min(0.85, 0.14 * mult_dia * (1.35 if eh_feriado else 1.0))
+    prob_ram = min(0.80, 0.10 * mult_dia * (1.80 if eh_feriado else 1.0))
+    prob_rede = min(0.75, 0.12 * mult_dia)
+    prob_downtime = min(0.45, 0.045 * mult_dia)
+
+    janelas_cpu = []
+    janelas_ram = []
+    janelas_rede = []
+    janelas_downtime = []
+
+    if random.random() < prob_cpu:
+        janelas_cpu.append(_sortear_janela_alerta(preferir_noite=True))
+        # Em feriados ou fins de semana pesados, pode haver uma 2ª janela no dia
+        if (eh_feriado or eh_fds) and random.random() < 0.35:
+            janelas_cpu.append(_sortear_janela_alerta(preferir_noite=False))
+
+    if random.random() < prob_ram:
+        janelas_ram.append(_sortear_janela_alerta(preferir_noite=True, duracao_min=random.choice([30, 45, 60, 90])))
+
+    if random.random() < prob_rede:
+        janelas_rede.append(_sortear_janela_alerta(preferir_noite=True, duracao_min=random.choice([18, 24, 36])))
+
+    if random.random() < prob_downtime:
+        # Downtime mínimo de 6 min (múltiplos de 3 min)
+        dur_down = random.choice([6, 9, 12, 15, 18, 24])
+        # ~80% dos downtimes acontecem logo após um pico de REDE (para o relatório detectar a correlação)
+        if random.random() < 0.80:
+            if janelas_rede:
+                dt_ini = janelas_rede[0][1]
+            else:
+                rede_ini, rede_fim = _sortear_janela_alerta(preferir_noite=True, duracao_min=random.choice([15, 21, 30]))
+                janelas_rede.append((rede_ini, rede_fim))
+                dt_ini = rede_fim
+            dt_ini = min(1440 - dur_down, (dt_ini // 3) * 3)
+        else:
+            dt_ini = (random.randint(1140, 1360) // 3) * 3  # mais comum à noite
+            dt_ini = min(1440 - dur_down, dt_ini)
+
+        janelas_downtime.append((dt_ini, dt_ini + dur_down))
+
+    return {
+        "eh_fds": eh_fds,
+        "eh_feriado": eh_feriado,
+        "cpu": janelas_cpu,
+        "ram": janelas_ram,
+        "rede": janelas_rede,
+        "downtime": janelas_downtime,
+    }
+
+
+def _fator_horario_ecommerce(hora_decimal):
+    """
+    Curva realista de e-commerce:
+    - Madrugada (00h-06h): tráfego bem baixo (~0.08 a 0.18)
+    - Manhã/Tarde (09h-18h): tráfego moderado (~0.45 a 0.65)
+    - Noite (20h-22h): pico diário (~0.90 a 1.00)
+    """
+    if 0.0 <= hora_decimal < 6.0:
+        return 0.10 + 0.06 * math.sin((hora_decimal / 6.0) * math.pi)
+    if 19.5 <= hora_decimal <= 22.5:
+        pico = math.exp(-((hora_decimal - 21.0) ** 2) / 1.8)
+        return min(1.0, 0.72 + 0.28 * pico)
+    # Transição suave no restante do dia
+    base = 0.42 + 0.25 * math.sin((hora_decimal - 6.0) * math.pi / 14.0)
+    return max(0.15, min(0.75, base))
+
+
+def GerarAlertaCPU(em_alerta, hora_decimal, vcpus, eh_feriado=False, eh_fds=False):
+    """Gera métricas de CPU com pico natural à noite (20h-22h) e elevação em feriados."""
+    fator = _fator_horario_ecommerce(hora_decimal)
+    bonus_feriado = 12.0 if eh_feriado else (5.0 if eh_fds else 0.0)
+
+    if em_alerta:
+        cpu_pct = round(min(99.5, max(80.0, 82.0 + fator * 13.0 + (3.0 if eh_feriado else 0.0) + random.uniform(-2.5, 3.0))), 1)
+        load_1m = round(vcpus * random.uniform(0.95, 1.50), 2)
+    else:
+        cpu_pct = round(min(74.0, max(6.0, 12.0 + fator * 38.0 + bonus_feriado + random.uniform(-3.5, 3.5))), 1)
+        load_1m = round(vcpus * random.uniform(0.12, 0.58), 2)
 
     por_nucleo = [round(min(100.0, max(1.0, cpu_pct + random.uniform(-6.0, 6.0))), 1) for _ in range(vcpus)]
     return {
@@ -1221,19 +1342,22 @@ def GerarAlertaCPU(em_alerta, hora_decimal, vcpus):
     }
 
 
-def GerarAlertaRAM(em_alerta, hora_decimal, ram_total, swap_total):
-    """Gera métricas de RAM e Swap ao longo do dia (alto uso se em_alerta == 1)."""
-    fator = _fator_horario(hora_decimal)
+def GerarAlertaRAM(em_alerta, hora_decimal, ram_total, swap_total, eh_feriado=False):
+    """Gera métricas de RAM e Swap com uso mais alto em feriados e picos de e-commerce."""
+    fator = _fator_horario_ecommerce(hora_decimal)
+    bonus_ram_feriado = 16.0 if eh_feriado else 0.0
+    bonus_swap_feriado = 18.0 if eh_feriado else 0.0
+
     if em_alerta:
-        ram_pct = round(min(97.5, max(76.0, 80.0 + fator * 13.0 + random.uniform(-2.0, 2.5))), 1)
-        swap_pct = round(min(85.0, max(20.0, 35.0 + fator * 35.0 + random.uniform(-4.0, 4.0))), 1)
+        ram_pct = round(min(97.5, max(78.0, 81.0 + fator * 12.0 + (4.0 if eh_feriado else 0.0) + random.uniform(-2.0, 2.5))), 1)
+        swap_pct = round(min(88.0, max(22.0, 32.0 + fator * 32.0 + bonus_swap_feriado * 0.6 + random.uniform(-4.0, 4.0))), 1)
         delta_sin = int(random.uniform(1.5, 4.0) * (1024 ** 2) * 180)
         delta_sout = int(random.uniform(3.0, 7.5) * (1024 ** 2) * 180)
     else:
-        ram_pct = round(min(68.0, max(28.0, 38.0 + fator * 18.0 + random.uniform(-3.0, 3.0))), 1)
-        swap_pct = round(random.uniform(2.0, 12.0), 1)
-        delta_sin = int(random.uniform(0.0, 0.2) * (1024 ** 2) * 180)
-        delta_sout = int(random.uniform(0.0, 0.3) * (1024 ** 2) * 180)
+        ram_pct = round(min(74.0 if not eh_feriado else 83.0, max(25.0, 34.0 + fator * 20.0 + bonus_ram_feriado + random.uniform(-2.5, 2.5))), 1)
+        swap_pct = round(min(45.0, max(1.0, 3.0 + fator * 8.0 + bonus_swap_feriado + random.uniform(-1.5, 2.5))), 1)
+        delta_sin = int(random.uniform(0.0, 0.35 if eh_feriado else 0.15) * (1024 ** 2) * 180)
+        delta_sout = int(random.uniform(0.0, 0.55 if eh_feriado else 0.25) * (1024 ** 2) * 180)
 
     ram_used = int(ram_total * (ram_pct / 100.0))
     ram_avail = max(0, ram_total - ram_used)
@@ -1255,21 +1379,25 @@ def GerarAlertaRAM(em_alerta, hora_decimal, ram_total, swap_total):
     }
 
 
-def GerarAlertaDisco(em_alerta, hora_decimal, disk_total):
-    """Gera métricas de Disco e I/O ao longo do dia (alto uso se em_alerta == 1)."""
-    fator = _fator_horario(hora_decimal)
+def GerarAlertaDisco(disk_base_pct, hora_decimal, disk_total):
+    """
+    Gera métricas de Disco acompanhando uma tendência progressiva de crescimento (disk_base_pct),
+    permitindo projeções realistas de alerta de disco no relatório.
+    """
+    fator = _fator_horario_ecommerce(hora_decimal)
+    disk_pct = round(min(97.5, max(25.0, disk_base_pct + random.uniform(-0.15, 0.20))), 2)
+    em_alerta = disk_pct >= 85.0
+
     if em_alerta:
-        disk_pct = round(min(97.0, max(85.0, 86.0 + fator * 8.0 + random.uniform(-1.0, 1.5))), 1)
-        delta_read_b = int(random.uniform(40, 120) * (1024 ** 2) * 180)
-        delta_write_b = int(random.uniform(50, 150) * (1024 ** 2) * 180)
-        delta_ops = random.randint(15000, 45000)
-        delta_time_ms = random.randint(40000, 120000)
+        delta_read_b = int(random.uniform(35, 110) * (1024 ** 2) * 180)
+        delta_write_b = int(random.uniform(45, 140) * (1024 ** 2) * 180)
+        delta_ops = random.randint(14000, 42000)
+        delta_time_ms = random.randint(35000, 110000)
     else:
-        disk_pct = round(min(70.0, max(35.0, 48.0 + fator * 6.0 + random.uniform(-1.0, 1.0))), 1)
-        delta_read_b = int(random.uniform(2, 12) * (1024 ** 2) * 180)
-        delta_write_b = int(random.uniform(3, 15) * (1024 ** 2) * 180)
-        delta_ops = random.randint(1200, 5000)
-        delta_time_ms = random.randint(800, 4000)
+        delta_read_b = int(random.uniform(2, 12) * (1024 ** 2) * 180 * (0.6 + fator))
+        delta_write_b = int(random.uniform(3, 15) * (1024 ** 2) * 180 * (0.6 + fator))
+        delta_ops = random.randint(1000, 5500)
+        delta_time_ms = random.randint(600, 4200)
 
     disk_used = int(disk_total * (disk_pct / 100.0))
     disk_free = max(0, disk_total - disk_used)
@@ -1288,38 +1416,53 @@ def GerarAlertaDisco(em_alerta, hora_decimal, disk_total):
     }
 
 
-def GerarAlertaRede(em_alerta, hora_decimal):
-    """Gera métricas de Rede ao longo do dia (alto tráfego/perda se em_alerta == 1)."""
-    fator = _fator_horario(hora_decimal)
+def GerarAlertaRede(em_alerta, hora_decimal, eh_feriado=False):
+    """
+    Gera métricas de Rede:
+    - Madrugada (00h-06h): queda acentuada em net_established e tráfego.
+    - Noite (20h-22h) e alertas: alto tráfego, conexões e perda de pacotes.
+    """
+    fator = _fator_horario_ecommerce(hora_decimal)
+    eh_madrugada = 0.0 <= hora_decimal < 6.0
+
     if em_alerta:
-        recv_mb_min = round(180.0 + fator * 140.0 + random.uniform(-20.0, 35.0), 3)
-        sent_mb_min = round(140.0 + fator * 110.0 + random.uniform(-15.0, 25.0), 3)
-        delta_drop = random.randint(40, 220)
-        delta_err = random.randint(10, 60)
-        latencia_ms = round(random.uniform(120.0, 320.0), 2)
-        perda_pct = round(random.uniform(3.0, 12.0), 2)
-        established = random.randint(350, 900)
+        recv_mb_min = round(190.0 + fator * 150.0 + random.uniform(-15.0, 35.0), 3)
+        sent_mb_min = round(150.0 + fator * 120.0 + random.uniform(-15.0, 25.0), 3)
+        delta_drop = random.randint(45, 240)
+        delta_err = random.randint(10, 65)
+        latencia_ms = round(random.uniform(125.0, 340.0), 2)
+        perda_pct = round(random.uniform(3.5, 13.0), 2)
+        established = random.randint(420, 980)
+    elif eh_madrugada:
+        recv_mb_min = round(random.uniform(3.0, 12.0), 3)
+        sent_mb_min = round(random.uniform(2.0, 9.0), 3)
+        delta_drop = 0
+        delta_err = 0
+        latencia_ms = round(random.uniform(10.0, 24.0), 2)
+        perda_pct = 0.0
+        established = random.randint(8, 28)   # queda clara de ESTABLISHED na madrugada
     else:
-        recv_mb_min = round(15.0 + fator * 30.0 + random.uniform(-5.0, 8.0), 3)
-        sent_mb_min = round(10.0 + fator * 25.0 + random.uniform(-4.0, 6.0), 3)
+        bonus = 1.25 if eh_feriado else 1.0
+        recv_mb_min = round((18.0 + fator * 45.0) * bonus + random.uniform(-4.0, 8.0), 3)
+        sent_mb_min = round((12.0 + fator * 32.0) * bonus + random.uniform(-3.0, 6.0), 3)
         delta_drop = random.randint(0, 2)
         delta_err = 0
-        latencia_ms = round(random.uniform(12.0, 38.0), 2)
+        latencia_ms = round(random.uniform(14.0, 42.0), 2)
         perda_pct = 0.0
-        established = random.randint(40, 180)
+        established = int((65 + fator * 210) * bonus + random.randint(-15, 20))
 
     return {
         "network_recv_mb_min": recv_mb_min,
         "network_sent_mb_min": sent_mb_min,
         "delta_bytes_recv": int(recv_mb_min * (1024 ** 2) * 3),  # 3 minutos
         "delta_bytes_sent": int(sent_mb_min * (1024 ** 2) * 3),
-        "delta_packets_recv": random.randint(8000, 40000),
-        "delta_packets_sent": random.randint(6000, 35000),
+        "delta_packets_recv": random.randint(2000, 9000) if eh_madrugada else random.randint(10000, 45000),
+        "delta_packets_sent": random.randint(1500, 7500) if eh_madrugada else random.randint(8000, 38000),
         "delta_drop": delta_drop,
         "delta_err": delta_err,
-        "net_established": established,
-        "net_time_wait": random.randint(10, 80),
-        "net_close_wait": random.randint(0, 15),
+        "net_established": max(1, established),
+        "net_time_wait": random.randint(3, 18) if eh_madrugada else random.randint(15, 95),
+        "net_close_wait": random.randint(0, 3) if eh_madrugada else random.randint(0, 15),
         "globalping_latencia_ms": latencia_ms,
         "globalping_perda_pct": perda_pct,
     }
@@ -1341,8 +1484,9 @@ def _meses_anteriores(qtd_meses):
 
 def executar_simulacao_24_meses():
     """
-    Simula os últimos 24 meses (captura de 3 em 3 min), 1 mês a cada 20 segundos.
-    Grava no padrão Bronze particionado por dia e envia ao S3 se AWS_ENVIAR=True.
+    Simula os últimos 24 meses (captura de 3 em 3 min), 1 mês a cada 20 segundos,
+    com sazonalidade mensal de e-commerce, picos à noite/fins de semana/feriados,
+    tendência gradual de disco e downtimes (>= 6 min) sem geração de alertas.
     """
     print(f"\n{'=' * 100}\nINICIANDO SIMULAÇÃO HISTÓRICA ({SIMULACAO_MESES} MESES | 1 MÊS A CADA {SIMULACAO_PAUSA_MES_S}s)\n{'=' * 100}")
 
@@ -1388,6 +1532,9 @@ def executar_simulacao_24_meses():
         "n_bs": 0, "n_br": 0, "n_ps": 0, "n_pr": 0, "n_err": 0, "n_drop": 0,
     }
 
+    # Disco cresce gradualmente ao longo dos dias (com rotação de logs antes do último mês)
+    disco_base_pct = 42.0
+
     meses = _meses_anteriores(SIMULACAO_MESES)
 
     for idx_mes, (ano, mes) in enumerate(meses, start=1):
@@ -1398,20 +1545,34 @@ def executar_simulacao_24_meses():
         if primeiro_dia > ultimo_dia:
             continue
 
-        print(f"\n[SIMULAÇÃO {idx_mes}/{len(meses)}] Gerando mês {ano}-{mes:02d} ({primeiro_dia} até {ultimo_dia})...")
+        # Variação sazonal + ruído próprio de cada mês para evitar meses idênticos
+        fator_mes = PESO_MENSAL_ECOMMERCE.get(mes, 1.0) * random.uniform(0.85, 1.20)
+        qtd_downtimes_mes = 0
+        qtd_janelas_alerta_mes = 0
+
+        print(f"\n[SIMULAÇÃO {idx_mes}/{len(meses)}] Gerando mês {ano}-{mes:02d} (peso={fator_mes:.2f} | {primeiro_dia} até {ultimo_dia})...")
         dia_atual = primeiro_dia
 
         while dia_atual <= ultimo_dia:
-            mapa = GerarAlerta(dia_atual)  # [CPU, RAM, DISCO, REDE, DOWNTIME]
-            alerta_cpu, alerta_ram, alerta_disco, alerta_rede, tem_downtime = mapa
+            plano = GerarAlerta(dia_atual, fator_mes=fator_mes)
+            eh_fds = plano["eh_fds"]
+            eh_feriado = plano["eh_feriado"]
+            janelas_downtime = plano["downtime"]
 
-            # Se DOWNTIME == 1, sorteia janela de 24 min sem captura
-            downtime_ini = random.randint(480, 1320) if tem_downtime else -1
-            downtime_fim = downtime_ini + 24 if tem_downtime else -1
+            qtd_downtimes_mes += len(janelas_downtime)
+            qtd_janelas_alerta_mes += len(plano["cpu"]) + len(plano["ram"]) + len(plano["rede"])
+
+            # Crescimento diário realista de disco (acelera em meses de alto volume)
+            disco_base_pct += random.uniform(0.10, 0.28) * fator_mes
+            # Antes do último mês, simula limpeza/expansão de logs ao passar de 84%
+            # Assim o mês mais recente sempre entra em rampa de subida para a projeção no relatório
+            if disco_base_pct > 84.0 and idx_mes < len(meses):
+                disco_base_pct = random.uniform(56.0, 64.0)
 
             linhas_sistema = []
             for minuto_dia in range(0, 1440, 3):  # de 3 em 3 minutos
-                if tem_downtime and downtime_ini <= minuto_dia < downtime_fim:
+                # REGRA DE DOWNTIME (>= 6 min sem captura e sem geração de alertas)
+                if _minuto_em_janelas(minuto_dia, janelas_downtime):
                     continue
 
                 hora = minuto_dia // 60
@@ -1419,10 +1580,14 @@ def executar_simulacao_24_meses():
                 hora_dec = minuto_dia / 60.0
                 ts = f"{dia_atual.strftime('%Y-%m-%d')} {hora:02d}:{minuto:02d}:00"
 
-                c = GerarAlertaCPU(alerta_cpu, hora_dec, vcpus)
-                r = GerarAlertaRAM(alerta_ram, hora_dec, ram_total, swap_total)
-                d = GerarAlertaDisco(alerta_disco, hora_dec, disk_total)
-                n = GerarAlertaRede(alerta_rede, hora_dec)
+                alerta_cpu_agora = _minuto_em_janelas(minuto_dia, plano["cpu"])
+                alerta_ram_agora = _minuto_em_janelas(minuto_dia, plano["ram"])
+                alerta_rede_agora = _minuto_em_janelas(minuto_dia, plano["rede"])
+
+                c = GerarAlertaCPU(alerta_cpu_agora, hora_dec, vcpus, eh_feriado=eh_feriado, eh_fds=eh_fds)
+                r = GerarAlertaRAM(alerta_ram_agora, hora_dec, ram_total, swap_total, eh_feriado=eh_feriado)
+                d = GerarAlertaDisco(disco_base_pct, hora_dec, disk_total)
+                n = GerarAlertaRede(alerta_rede_agora, hora_dec, eh_feriado=eh_feriado)
 
                 acum["swap_sin"] += r["delta_sin"]
                 acum["swap_sout"] += r["delta_sout"]
@@ -1535,7 +1700,10 @@ def executar_simulacao_24_meses():
 
             dia_atual += datetime.timedelta(days=1)
 
-        print(f"[SIMULAÇÃO {idx_mes}/{len(meses)}] Mês {ano}-{mes:02d} concluído.")
+        print(
+            f"[SIMULAÇÃO {idx_mes}/{len(meses)}] Mês {ano}-{mes:02d} concluído "
+            f"(janelas alerta={qtd_janelas_alerta_mes} | downtimes={qtd_downtimes_mes} | disco final={disco_base_pct:.1f}%)."
+        )
         if idx_mes < len(meses):
             print(f"Aguardando {SIMULACAO_PAUSA_MES_S}s para o próximo mês...")
             time.sleep(SIMULACAO_PAUSA_MES_S)
@@ -1593,6 +1761,3 @@ except KeyboardInterrupt:
 
 except Exception as e:
     print(f"\nErro inesperado na captura: [ CÓDIGO ERRO = {e.args} ]\n\n{'=' * 100}\n")
-
-
-    
